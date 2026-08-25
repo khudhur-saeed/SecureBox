@@ -3,7 +3,7 @@
 set -euo pipefail
 
 if [ $# -ne 1 ]; then
-    echo "True usage: ./run.sh <login|register>"
+    echo "Usage: ./run.sh <login|register>"
     exit 1
 fi
 
@@ -39,6 +39,6 @@ elif [ "$1" == "register" ]; then
     python -m Client.main register
 else
     echo "Unknown argument: $1"
-    echo "True usage: ./run.sh <login|register>"
+    echo "Usage: ./run.sh <login|register>"
     exit 1
 fi

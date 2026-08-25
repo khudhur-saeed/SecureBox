@@ -1,16 +1,16 @@
 from uuid import UUID
 from typing import List
-from fastapi import APIRouter, status, HTTPException,Depends
+from fastapi import APIRouter, status, HTTPException, Depends
 from sqlalchemy import select 
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.session import get_async_db
-from app.db.models  import VaultItem, User
+from app.db.models import VaultItem, User
 from app.api.deps import get_current_user 
 from app.schemas.vault import VaultItemResponse, VaultItemCreateRequest, VaultListResponse, VaultItemUpdate
 import base64 
 import binascii
 
-router = APIRouter(prefix="/vault",tags=["Vault Items"])
+router = APIRouter(prefix="/vault", tags=["Vault Items"])
 
 @router.get("", response_model=VaultListResponse)
 async def get_vault_items(
@@ -119,14 +119,14 @@ async def delete_vault_item(
     await db.commit()
     return None
     
-@router.put("/{item_id}")
+@router.put("/{item_id}", response_model=VaultItemResponse)
 async def update_vault_item(
     item_id: UUID,
     payload: VaultItemUpdate,
     db: AsyncSession = Depends(get_async_db),
     current_user: User = Depends(get_current_user)
 ):
-    query = select(VaultItem).where(VaultItem.id == item_id,VaultItem.user_id == current_user.id)
+    query = select(VaultItem).where(VaultItem.id == item_id, VaultItem.user_id == current_user.id)
     result = await db.execute(query)
     stored_vault_item = result.scalar_one_or_none()
 
@@ -142,26 +142,25 @@ async def update_vault_item(
         auth_tag_raw = base64.b64decode(payload.auth_tag)
     except (binascii.Error, ValueError):
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid Base64 encoding in payload"
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid Base64 encoding in cryptographic fields.",
         )
 
-    if len(nonce_raw) != 12 :
+    if len(nonce_raw) != 12:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid cryptographic parameters"
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Nonce must be exactly 12 bytes.",
         )
 
-    if len(auth_tag_raw) != 16 :
+    if len(auth_tag_raw) != 16:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid cryptographic parameters"
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Authentication tag must be exactly 16 bytes.",
         )
 
     stored_vault_item.nonce = nonce_raw
     stored_vault_item.ciphertext = ciphertext_raw
     stored_vault_item.auth_tag = auth_tag_raw
-    
 
     await db.commit()
     await db.refresh(stored_vault_item)
@@ -170,7 +169,7 @@ async def update_vault_item(
         id=stored_vault_item.id,
         nonce=base64.b64encode(stored_vault_item.nonce).decode('utf-8'),
         ciphertext=base64.b64encode(stored_vault_item.ciphertext).decode('utf-8'),
-        auth_tag=base64.b64encode(stored_vault_item.auth_tag).decode('utf-8')
+        auth_tag=base64.b64encode(stored_vault_item.auth_tag).decode('utf-8'),
     )
 
     

@@ -48,11 +48,11 @@ class ApiClient:
         response.raise_for_status()
         return response.json()
 
-    def login(self, email: str, auth_key_b64: str) -> str:
+    def login(self, email: str, encrypted_challenge: str) -> str:
         """Authenticates using the derived MAK, retrieves JWT access token, and sets session header."""
         payload = {
             "email": email,
-            "auth_response": auth_key_b64,
+            "auth_response": encrypted_challenge,
         }
         response = self.client.post("/api/v1/auth/verify-challenge", json=payload)
         response.raise_for_status()

@@ -102,8 +102,6 @@ def generate_passphrase(
     words = wordlist or DEFAULT_WORDLIST
     selected_words = [secrets.choice(words) for _ in range(num_words)]
 
-    selected_words = [secrets.choice(words) for _ in range(num_words)]
-
     if capitalize:
         selected_words = [w.capitalize() for w in selected_words]
 
@@ -126,8 +124,6 @@ def calculate_entropy(password:str) -> Tuple[float, str]:
 
     if pool_size == 0:
         pool_size = 256
-
-    entropy = len(password) * math.log2(pool_size)
 
     entropy = len(password) * math.log2(pool_size)
 

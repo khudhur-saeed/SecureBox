@@ -2,6 +2,8 @@ import base64
 import json
 import os
 import sys
+import hmac
+import hashlib
 import uuid
 from typing import Optional
 from datetime import datetime
@@ -141,6 +143,7 @@ def login(
             time_cost = prelogin_data.get("kdf_iterations", 3)
             memory_cost = prelogin_data.get("kdf_memory", 65536)
             parallelism = prelogin_data.get("kdf_parallelism", 4)
+            raw_challenge = prelogin_data.get("auth_challenge")
 
         # Step 2: Client-side Key Derivation
         with console.status("[bold yellow]Deriving keys locally...[/bold yellow]"):
@@ -151,11 +154,22 @@ def login(
                 memory_cost=memory_cost,
                 parallelism=parallelism,
             )
+            
             mak_b64 = base64.b64encode(mak).decode("utf-8")
+        
+        challenge_bytes = base64.b64decode(raw_challenge)
+        challenge_signature = hmac.new(
+            key=mak,
+            msg=challenge_bytes,
+            digestmod=hashlib.sha256,
+        ).digest()
+        challenge_signature_b64 = base64.b64encode(
+            challenge_signature
+        ).decode("utf-8")
 
         # Step 3: Server authentication
         with console.status("[bold yellow]Authenticating session...[/bold yellow]"):
-            api.login(email=email, auth_key_b64=mak_b64)
+            api.login(email=email, encrypted_challenge=challenge_signature_b64)
 
         console.print(
             f"\n[bold green]✓ Successfully authenticated as [white]{email}[/white]![/bold green]\n"

@@ -332,7 +332,10 @@ python -m Client.main login
 |Command|Action|
 |`list`|Fetch and decrypt vault items|
 |`add`|Encrypt and upload a new vault item|
+|`update [UUID]`|Update an existing vault item with fresh encryption|
+|`search [query]`|Search vault items in memory by keyword|
 |`delete <UUID>`|Permanently delete a vault item|
+|`generate` / `gen`|Generate a CSPRNG password or Diceware passphrase|
 |`help`|Show available commands|
 |`exit` / `quit`|Purge keys from RAM and exit|
 

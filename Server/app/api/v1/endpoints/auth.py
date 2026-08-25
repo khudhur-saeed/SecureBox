@@ -4,9 +4,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.session import get_async_db
 from app.db.models import User, AuthChallenge
 from sqlalchemy import select
-from datetime import datetime, timezone, timedelta
 from app.core.config import settings
 import base64
+import binascii
 import hmac
 import hashlib
 import secrets
@@ -97,9 +97,16 @@ async def preflight_challenge(
     # Line 2: Generate 32 bytes of secure random data for the challenge nonce
     raw_challenge = os.urandom(32)
     encoded_challenge = base64.b64encode(raw_challenge).decode('utf-8')
-
+    
     # Line 3: Handle non-existent user (Anti-Enumeration Defense)
     if not user:
+        # Perform a dummy HMAC computation to match real-user timing
+        dummy_key = os.urandom(32)
+        hmac.new(
+            key=dummy_key,
+            msg=raw_challenge,
+            digestmod=hashlib.sha256,
+        ).digest()
         # Return deterministic dummy parameters so timing/structure match real users
         dummy_salt = base64.b64encode(b"dummy_salt_bytes_16!").decode('utf-8')
         return PreflightResponse(
@@ -117,14 +124,28 @@ async def preflight_challenge(
         .where(AuthChallenge.user_id == user.id)
     )
     await db.execute(delete_old_query)
+    try:
+        auth_key = base64.b64decode(user.server_password_hash, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Invalid authentication key configuration."
+        )
 
-    # Line 5: Store the new challenge in PostgreSQL with a 5-minute TTL
+    stored_encrypted_challenge = hmac.new(
+        key=auth_key,
+        msg=raw_challenge,
+        digestmod=hashlib.sha256,
+    ).digest()
+
+    # Line 5: Store the encrypted challenge in PostgreSQL with a 5-minute TTL
     expires_at = now + timedelta(minutes=5)
     new_challenge = AuthChallenge(
         user_id=user.id,
-        challenge=raw_challenge,
+        challenge=stored_encrypted_challenge,
         expires_at=expires_at
     )
+
     db.add(new_challenge)
     await db.commit()
 
@@ -176,23 +197,29 @@ async def verify_challenge(
 
     # Line 4: Decode client's submitted auth_response signature from Base64
     try:
-        submitted_signature = base64.b64decode(payload.auth_response)
-    except Exception:
+        submitted_signature = base64.b64decode(
+            payload.auth_response,
+            validate=True,
+        )
+    except (binascii.Error, ValueError):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Invalid Base64 string submitted for auth_response."
         )
 
-    # Line 5: Delete the used challenge nonce immediately to prevent Replay Attacks
-    await db.delete(stored_challenge)
-    await db.commit()
-
-    # Line 6: Perform constant-time verification of the signature
-    if not secrets.compare_digest(payload.auth_response, user.server_password_hash):
+    # Line 5: Verify the response before consuming the challenge.
+    if not secrets.compare_digest(submitted_signature, stored_challenge.challenge):
+        # Delete the challenge on failure to prevent brute-force retries
+        await db.delete(stored_challenge)
+        await db.commit()
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid authentication credentials."
         )
+
+    # Line 6: Delete the used challenge nonce to prevent replay attacks.
+    await db.delete(stored_challenge)
+    await db.commit()
     
     # Line 7: Create JWT payload and sign token
     token_expires_in = 3600  # Token valid for 1 hour (3600 seconds)

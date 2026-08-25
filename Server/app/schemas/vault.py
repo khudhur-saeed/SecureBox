@@ -4,7 +4,7 @@ from pydantic import BaseModel, Field
 
 class VaultItemCreateRequest(BaseModel):
     """Schema for storing an encrypted vault item."""
-    id: UUID = Field(..., description="Core Vault Enhancements & Tooling")
+    id: UUID = Field(..., description="Client-generated UUID for the vault item")
     nonce: str = Field(..., description="Base64 encoded 12-byte initialization vector")
     ciphertext: str = Field(..., description="Base64 encoded AES-256-GCM encrypted payload")
     auth_tag: str = Field(..., description="Base64 encoded 16-byte authentication tag")
@@ -21,10 +21,11 @@ class VaultItemResponse(BaseModel):
 
 class VaultListResponse(BaseModel):
     """Container schema for returning multiple vault items."""
-    items: List[VaultItemResponse] 
+    items: List[VaultItemResponse]
+    total: int
 
 class VaultItemUpdate(BaseModel):
-    """Updating an exsiting vault item"""
+    """Updating an existing vault item."""
     nonce: str = Field(..., description="New Generated Base64 encoded 12-byte")
     ciphertext: str = Field(...,description="Updated vault item")
     auth_tag: str = Field(..., description="Recalculated auth_tag for the updated vault item")

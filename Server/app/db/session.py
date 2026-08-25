@@ -1,4 +1,3 @@
-import os
 from app.core.config import settings
 from typing import AsyncGenerator
 from sqlalchemy.ext.asyncio import (
@@ -7,11 +6,10 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-DATABASE_URL = os.getenv("DATABASE_URL", "my local database url")
 
 engine = create_async_engine(
     settings.DATABASE_URL,
-    echo=True,
+    echo=False,
     future=True
 )
 
