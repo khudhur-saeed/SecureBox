@@ -27,7 +27,9 @@ class User(Base, TimestampMixin):
     __tablename__ = "users"
 
     __table_args__ = (
-        CheckConstraint("OCTET_LENGTH(kdf_salt) >= 16", name="check_kdf_salt_length"),  
+        CheckConstraint("OCTET_LENGTH(kdf_salt) >= 16", name="check_kdf_salt_length"),
+        CheckConstraint("OCTET_LENGTH(svk_nonce) = 12", name="check_svk_nonce_length"),
+        CheckConstraint("OCTET_LENGTH(svk_auth_tag) = 16", name="check_svk_auth_tag_length"),  
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -67,11 +69,25 @@ class User(Base, TimestampMixin):
         default=4
     )
 
-    server_password_hash: Mapped[str] = mapped_column(
+    server_password_hash: Mapped[str] = mapped_column( 
         String(255),
         nullable=False,
     )
 
+    encrypted_svk: Mapped[bytes] = mapped_column(
+        BYTEA,
+        nullable=True
+    )
+
+    svk_nonce: Mapped[bytes] = mapped_column( 
+        nullable=True
+    )
+
+    svk_auth_tag:Mapped[bytes] =  mapped_column(
+        BYTEA,
+        nullable=True
+    )
+    
   
     auth_challenges: Mapped[List["AuthChallenge"]] = relationship(
         back_populates="user", 

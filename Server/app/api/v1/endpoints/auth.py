@@ -37,7 +37,7 @@ async def register_user(
     payload: UserRegisterRequest, 
     db: AsyncSession = Depends(get_async_db)
 ):
-# Line 1: Query the database to check if the email is already registered
+    # Line 1: Query the database to check if the email is already registered
     query = select(User).where(User.email == payload.email)
     result = await db.execute(query)
     existing_user = result.scalar_one_or_none()
@@ -51,21 +51,48 @@ async def register_user(
 
     # Line 3: Convert Base64 salt string from CLI back into raw binary bytes
     try:
+        raw_encrypted_svk = base64.b64decode(payload.encrypted_svk)
+        raw_svk_nonce = base64.b64decode(payload.svk_nonce)
+        raw_svk_auth_tag = base64.b64decode(payload.svk_auth_tag)
         raw_salt = base64.b64decode(payload.kdf_salt)
     except Exception:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Invalid Base64 format for kdf_salt."
+            detail="Invalid Base64 formatting for cryptographic fields."
         )
-
-    # Line 4: Instantiate the User ORM model
+    # Line 4: Enforce cryptographic byte boundaries
+    if len(raw_salt) < 16:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="KDF salt must be at least 16 bytes.",
+        )
+    if len(raw_svk_nonce) != 12:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="SVK nonce must be 12 byte.",
+        )
+    if len(raw_svk_auth_tag) != 16:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="SVK auth tag must be exactly 16 bytes.",
+        ) 
+    if len(raw_encrypted_svk) != 32:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Encrypted SVK must be exactly 32 bytes",
+        )                                              
+    
+    # Line 5: Instantiate the User ORM model
     new_user = User(
         email=payload.email,
         kdf_salt=raw_salt,
         kdf_memory=payload.kdf_memory,
         kdf_iterations=payload.kdf_iterations,
         kdf_parallelism=payload.kdf_parallelism,
-        server_password_hash=payload.server_password_hash
+        server_password_hash=payload.server_password_hash,
+        encrypted_svk=raw_encrypted_svk,
+        svk_nonce=raw_svk_nonce,
+        svk_auth_tag=raw_svk_auth_tag,
     )
 
     # Line 5: Persist to PostgreSQL asynchronously
@@ -236,5 +263,8 @@ async def verify_challenge(
     return TokenResponse(
         access_token=access_token,
         token_type="bearer",
-        expires_in=token_expires_in
+        expires_in=token_expires_in,
+        encrypted_svk=base64.b64encode(user.encrypted_svk).decode("utf-8"),
+        svk_nonce=base64.b64encode(user.svk_nonce).decode("utf-8"),
+        svk_auth_tag=base64.b64encode(user.svk_auth_tag).decode("utf-8"),
     )

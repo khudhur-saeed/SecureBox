@@ -9,6 +9,9 @@ class UserRegisterRequest(BaseModel):
     kdf_iterations: int = Field(..., ge=3, description="Time cost / iterations (minimum 3)")
     kdf_parallelism: int = Field(..., ge=1, description="Parallelism threads (minimum 1)")
     server_password_hash: str = Field(..., max_length=255, description="Argon2id(MPH)")
+    encrypted_svk: str = Field(...,description="Base64 encoded encrypted SVK")
+    svk_nonce: str = Field(...,description="Base64 encoded 12-byte SVK nonce")
+    svk_auth_tag: str = Field(...,description="Base64 encoded 16-byte SVK auth tag")
 
 class UserRegisterResponse(BaseModel):
     """Schema returned after successful registration."""
@@ -37,3 +40,6 @@ class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     expires_in: int
+    encrypted_svk: str = Field(...,description="Base64 encoded encrypted SVK")
+    svk_nonce: str = Field(...,description="Base64 encoded 12-byte SVK nonce")
+    svk_auth_tag: str = Field(...,description="Base64 encoded 16-byte SVK auth tag")

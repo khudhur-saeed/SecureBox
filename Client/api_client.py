@@ -28,6 +28,9 @@ class ApiClient:
         email: str,
         kdf_salt_b64: str,
         server_password_hash_b64: str,
+        encrypted_svk:str,
+        svk_nonce:str,
+        svk_auth_tag:str,
         kdf_memory: int = 65536,
         kdf_iterations: int = 3,
         kdf_parallelism: int = 4,
@@ -43,12 +46,15 @@ class ApiClient:
             "kdf_iterations": kdf_iterations,
             "kdf_parallelism": kdf_parallelism,
             "server_password_hash": server_password_hash_b64,
+            "encrypted_svk":encrypted_svk,
+            "svk_nonce":svk_nonce,
+            "svk_auth_tag":svk_auth_tag,
         }
         response = self.client.post("/api/v1/auth/register", json=payload)
         response.raise_for_status()
         return response.json()
 
-    def login(self, email: str, encrypted_challenge: str) -> str:
+    def login(self, email: str, encrypted_challenge: str) -> dict:
         """Authenticates using the derived MAK, retrieves JWT access token, and sets session header."""
         payload = {
             "email": email,
@@ -56,12 +62,11 @@ class ApiClient:
         }
         response = self.client.post("/api/v1/auth/verify-challenge", json=payload)
         response.raise_for_status()
-
         data = response.json()
         token = data["access_token"]
         self.access_token = token
         self.client.headers.update({"Authorization": f"Bearer {token}"})
-        return token
+        return data
 
     # --------------------------------------------------------------------------
     # Protected Vault Endpoints

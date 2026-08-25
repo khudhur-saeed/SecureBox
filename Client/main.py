@@ -15,7 +15,7 @@ from rich.table import Table
 import typer
 
 from Client.api_client import ApiClient
-from Client.crypto import decrypt_vault_item, derive_master_keys, encrypt_vault_item
+from Client.crypto import decrypt_vault_item, derive_master_keys, encrypt_vault_item, decrypt_svk, encrypt_svk
 from Client.generator import generate_passphrase, generate_password, calculate_entropy
 
 
@@ -72,7 +72,7 @@ def register(
             kdf_parallelism = 4
 
             # Derive MEK (for local vault encryption) and MAK (to send as server_password_hash)
-            _, mak = derive_master_keys(
+            mek, mak = derive_master_keys(
                 master_password=password,
                 salt=auth_salt,
                 time_cost=kdf_iterations,
@@ -80,6 +80,12 @@ def register(
                 parallelism=kdf_parallelism,
             )
             mak_b64 = base64.b64encode(mak).decode("utf-8")
+
+            svk = os.urandom(32)
+            encrypted_svk_blob = encrypt_svk(
+                mek=mek,
+                svk=svk
+            )
 
         with console.status("[bold green]Contacting server...[/bold green]"):
             api.register(
@@ -89,6 +95,9 @@ def register(
                 kdf_memory=kdf_memory,
                 kdf_iterations=kdf_iterations,
                 kdf_parallelism=kdf_parallelism,
+                encrypted_svk=encrypted_svk_blob["encrypted_svk"],
+                svk_nonce=encrypted_svk_blob["svk_nonce"],
+                svk_auth_tag=encrypted_svk_blob["svk_auth_tag"],
             )
 
         console.print(
@@ -144,6 +153,7 @@ def login(
             memory_cost = prelogin_data.get("kdf_memory", 65536)
             parallelism = prelogin_data.get("kdf_parallelism", 4)
             raw_challenge = prelogin_data.get("auth_challenge")
+            
 
         # Step 2: Client-side Key Derivation
         with console.status("[bold yellow]Deriving keys locally...[/bold yellow]"):
@@ -169,14 +179,19 @@ def login(
 
         # Step 3: Server authentication
         with console.status("[bold yellow]Authenticating session...[/bold yellow]"):
-            api.login(email=email, encrypted_challenge=challenge_signature_b64)
-
+            login_data = api.login(email=email, encrypted_challenge=challenge_signature_b64)
+            svk = decrypt_svk(
+                mek=mek,
+                svk_nonce_b64=login_data["svk_nonce"],
+                svk_auth_tag_b64=login_data["svk_auth_tag"],
+                encrypted_svk_b64=login_data["encrypted_svk"],
+            )
         console.print(
             f"\n[bold green]✓ Successfully authenticated as [white]{email}[/white]![/bold green]\n"
         )
 
         # Start interactive vault session loop
-        _interactive_vault_session(api=api, mek=mek, user_email=email)
+        _interactive_vault_session(api=api, svk=svk, user_email=email)
 
     except httpx.HTTPStatusError as e:
         try:
@@ -196,7 +211,7 @@ def login(
 # ------------------------------------------------------------------------------
 
 
-def _interactive_vault_session(api: ApiClient, mek: bytes, user_email: str) -> None:
+def _interactive_vault_session(api: ApiClient, svk: bytes, user_email: str) -> None:
     """Maintains an interactive CLI session holding the derived MEK in memory."""
     console.print(
         f"[dim]Type [bold cyan]help[/bold cyan] for commands or [bold cyan]exit[/bold cyan] to lock vault and quit.[/dim]\n"
@@ -224,15 +239,15 @@ def _interactive_vault_session(api: ApiClient, mek: bytes, user_email: str) -> N
                 _print_help_table()
 
             elif cmd_lower == "list":
-                _handle_list_vault(api=api, mek=mek)
+                _handle_list_vault(api=api, svk=svk)
 
             elif cmd_lower == "add":
-                _handle_add_vault_item(api=api, mek=mek)
+                _handle_add_vault_item(api=api, svk=svk)
 
             elif cmd_lower.startswith("update"):
                 parts = command.split()
                 item_id = parts[1] if len(parts) > 1 else None
-                _handle_update_vault_item(api=api, mek=mek, item_id=item_id)
+                _handle_update_vault_item(api=api, svk=svk, item_id=item_id)
 
             elif cmd_lower.startswith("delete"):
                 parts = command.split()
@@ -245,9 +260,9 @@ def _interactive_vault_session(api: ApiClient, mek: bytes, user_email: str) -> N
             elif cmd_lower.startswith("search"):
                 parts = command.split(maxsplit=1)
                 search_query = parts[1].strip() if len(parts) > 1 else None
-                _handle_search_vault(api=api, mek=mek, query=search_query)
+                _handle_search_vault(api=api, svk=svk, query=search_query)
             elif cmd_lower.startswith("generate") or cmd_lower == "gen":
-                _handle_generate_password(api=api, mek=mek)
+                _handle_generate_password(api=api, svk=svk)
             else:
                 console.print(
                     f"[bold red]Unknown command:[/bold red] '{command}'. Type [bold cyan]help[/bold cyan] for available commands."
@@ -265,7 +280,7 @@ def _interactive_vault_session(api: ApiClient, mek: bytes, user_email: str) -> N
 # ------------------------------------------------------------------------------
 
 
-def _handle_list_vault(api: ApiClient, mek: bytes) -> None:
+def _handle_list_vault(api: ApiClient, svk: bytes) -> None:
     """Fetches encrypted items from server, decrypts locally, and prints a formatted table."""
     try:
         with console.status("[bold green]Fetching & decrypting vault items...[/bold green]"):
@@ -294,7 +309,7 @@ def _handle_list_vault(api: ApiClient, mek: bytes) -> None:
 
             try:
                 plaintext_str = decrypt_vault_item(
-                    mek=mek,
+                    svk=svk,
                     item_id=item_id,
                     nonce_b64=nonce_b64,
                     ciphertext_b64=ciphertext_b64,
@@ -327,7 +342,7 @@ def _handle_list_vault(api: ApiClient, mek: bytes) -> None:
         )
 
 
-def _handle_add_vault_item(api: ApiClient, mek: bytes) -> None:
+def _handle_add_vault_item(api: ApiClient, svk: bytes) -> None:
     """Prompts for credentials, encrypts them locally with AES-256-GCM, and uploads to the server."""
     title = Prompt.ask("Enter service / website title (e.g. GitHub)").strip()
     username = Prompt.ask("Enter username / login email").strip()
@@ -361,7 +376,7 @@ def _handle_add_vault_item(api: ApiClient, mek: bytes) -> None:
     item_id = str(uuid.uuid4())
 
     encrypted_data = encrypt_vault_item(
-        mek=mek,
+        svk=svk,
         item_id=item_id,
         plaintext=plaintext_str,
     )
@@ -383,7 +398,7 @@ def _handle_add_vault_item(api: ApiClient, mek: bytes) -> None:
         )
 
 
-def _handle_update_vault_item(api: ApiClient, mek: bytes, item_id: Optional[str] = None) -> None:
+def _handle_update_vault_item(api: ApiClient, svk: bytes, item_id: Optional[str] = None) -> None:
     """Fetches an existing item, decrypts it to show current values, prompts for edits, and uploads re-encrypted data."""
     try:
         with console.status("[bold green]Fetching vault items...[/bold green]"):
@@ -403,7 +418,7 @@ def _handle_update_vault_item(api: ApiClient, mek: bytes, item_id: Optional[str]
 
         try:
             plaintext_str = decrypt_vault_item(
-                mek=mek,
+                svk=svk,
                 item_id=item_id,
                 nonce_b64=target_item["nonce"],
                 ciphertext_b64=target_item["ciphertext"],
@@ -436,7 +451,7 @@ def _handle_update_vault_item(api: ApiClient, mek: bytes, item_id: Optional[str]
 
         # Fresh Nonce generation is handled inside encrypt_vault_item
         encrypted_data = encrypt_vault_item(
-            mek=mek,
+            svk=svk,
             item_id=item_id,
             plaintext=updated_plaintext_str,
         )
@@ -472,7 +487,7 @@ def _handle_delete_vault_item(api: ApiClient, item_id: str) -> None:
         console.print(
             f"[bold red]Failed to delete item ({e.response.status_code}): {e.response.text}[/bold red]"
         )
-def _handle_search_vault(api: ApiClient, mek: bytes, query: Optional[str] = None) -> None:
+def _handle_search_vault(api: ApiClient, svk: bytes, query: Optional[str] = None) -> None:
     """Fetches encrypted items, decrypts them in RAM, and filters matches locally."""
     try:
     
@@ -504,7 +519,7 @@ def _handle_search_vault(api: ApiClient, mek: bytes, query: Optional[str] = None
 
             try:
                 plaintext_str = decrypt_vault_item(
-                    mek=mek,
+                    svk=svk,
                     item_id=item_id,
                     nonce_b64=nonce_b64,
                     ciphertext_b64=ciphertext_b64,
@@ -555,7 +570,7 @@ def _handle_search_vault(api: ApiClient, mek: bytes, query: Optional[str] = None
         )
     except Exception as e:
         console.print(f"[bold red]An unexpected error occurred: {e}[/bold red]\n")
-def _handle_generate_password(api: ApiClient, mek: bytes)-> None:
+def _handle_generate_password(api: ApiClient, svk: bytes)-> None:
     """Prompts for preferences, generates a CSPRNG secret, and optionally saves it directly to the vault."""
     gen_type = Prompt.ask(
         "[bold cyan]Select type[/bold cyan]",
@@ -610,7 +625,7 @@ def _handle_generate_password(api: ApiClient, mek: bytes)-> None:
     item_id = str(uuid.uuid4())
 
     encrypted_data = encrypt_vault_item(
-        mek=mek,
+        svk=svk,
         item_id=item_id,
         plaintext=plaintext_str,
     )

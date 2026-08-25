@@ -39,7 +39,7 @@ def derive_master_keys(
     return mek, auth_key
 
 def encrypt_vault_item(
-    mek: bytes,
+    svk: bytes,
     item_id: str,
     plaintext: str,
 ) -> dict:
@@ -64,7 +64,7 @@ def encrypt_vault_item(
     data_bytes = plaintext.encode("utf-8") if isinstance(plaintext, str) else plaintext
 
     # 4. Encrypt using AES-256-GCM
-    aesgcm = AESGCM(mek)
+    aesgcm = AESGCM(svk)
     encrypted_blob = aesgcm.encrypt(
         nonce=nonce,
         data=data_bytes,
@@ -84,7 +84,7 @@ def encrypt_vault_item(
 
 
 def decrypt_vault_item(
-    mek: bytes,
+    svk: bytes,
     item_id: str,
     nonce_b64: str,
     ciphertext_b64: str,
@@ -113,7 +113,7 @@ def decrypt_vault_item(
     associated_data = item_id.encode("utf-8")
 
     # 3. Decrypt and verify tag
-    aesgcm = AESGCM(mek)
+    aesgcm = AESGCM(svk)
     decrypted_bytes = aesgcm.decrypt(
         nonce=nonce,
         data=full_encrypted_payload,
@@ -122,3 +122,41 @@ def decrypt_vault_item(
 
     return decrypted_bytes.decode("utf-8")
 
+
+def encrypt_svk(mek:bytes, svk:bytes)-> dict:
+    """Wraps (encrypts) the 32-byte SVK using the derived MEK via AES-256-GCM."""
+    svk_nonce_raw = os.urandom(12)
+    aesgcm = AESGCM(mek)
+
+    encrypted_blob = aesgcm.encrypt(
+        nonce=svk_nonce_raw,
+        data=svk,
+        associated_data=None,
+    )
+    encrypted_svk = encrypted_blob[:-16] 
+    svk_auth_tag_raw = encrypted_blob[-16:]
+
+    return {
+        "encrypted_svk":base64.b64encode(encrypted_svk).decode('utf-8'),
+        "svk_nonce":base64.b64encode(svk_nonce_raw).decode('utf-8'),
+        "svk_auth_tag":base64.b64encode(svk_auth_tag_raw).decode('utf-8')
+    }
+
+def decrypt_svk(mek:bytes, svk_nonce_b64:str, svk_auth_tag_b64:str, encrypted_svk_b64:str)-> bytes:
+    """Unwraps (decrypts) the SVK into transient client RAM using MEK."""
+   
+    aesgcm = AESGCM(mek)
+
+    encrypted_svk = base64.b64decode(encrypted_svk_b64)
+    svk_nonce = base64.b64decode(svk_nonce_b64)
+    svk_auth_tag = base64.b64decode(svk_auth_tag_b64)
+
+    encrypted_blob = encrypted_svk + svk_auth_tag 
+
+    svk_raw = aesgcm.decrypt(
+        nonce=svk_nonce,
+        data=encrypted_blob,
+        associated_data=None,
+    )
+
+    return svk_raw
