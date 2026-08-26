@@ -114,4 +114,31 @@ class ApiClient:
         response.raise_for_status()
         return response.json()
 
+    def rotate_password(
+        self,
+        new_kdf_salt_b64: str,
+        new_server_password_hash_b64: str,
+        new_encrypted_svk_b64: str,
+        new_svk_nonce_b64: str,
+        new_svk_auth_tag_b64: str,
+        new_kdf_memory: int = 65536,
+        new_kdf_iterations: int = 3,
+        new_kdf_parallelism: int = 4,
+    ) -> dict:
+        """Sends the re-wrapped SVK bundle and new MAK to rotate the master password."""
+        payload = {
+            "new_kdf_salt": new_kdf_salt_b64,
+            "new_kdf_memory": new_kdf_memory,
+            "new_kdf_iterations": new_kdf_iterations,
+            "new_kdf_parallelism": new_kdf_parallelism,
+            "new_server_password_hash": new_server_password_hash_b64,
+            "new_encrypted_svk": new_encrypted_svk_b64,
+            "new_svk_nonce": new_svk_nonce_b64,
+            "new_svk_auth_tag": new_svk_auth_tag_b64,
+        }
+        response = self.client.put("/api/v1/auth/rotate-password", json=payload)
+        response.raise_for_status()
+        return response.json()
+
+
     

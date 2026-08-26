@@ -43,3 +43,18 @@ class TokenResponse(BaseModel):
     encrypted_svk: str = Field(...,description="Base64 encoded encrypted SVK")
     svk_nonce: str = Field(...,description="Base64 encoded 12-byte SVK nonce")
     svk_auth_tag: str = Field(...,description="Base64 encoded 16-byte SVK auth tag")
+
+class PasswordRotationRequest(BaseModel):
+    """Payload for rotating master password and re-wrapped SVK."""
+    new_kdf_salt: str = Field(..., description="Base64 encoded new Argon2id salt (min 16 bytes)")
+    new_kdf_memory: int = Field(...,ge=65536, description="Memory cost in KiB (minimum 64 MiB)")
+    new_kdf_iterations: int = Field(...,ge=3, description="Time cost / iterations (minimum 3)")
+    new_kdf_parallelism: int = Field(..., ge=1, description="Parallelism threads (minimum 1)")
+    new_server_password_hash: str = Field(..., max_length=255, description="New Argon2id(MPH) / MAK")
+    new_encrypted_svk: str = Field(..., description="Base64 encoded SVK wrapped with new MEK")
+    new_svk_nonce: str = Field(..., description="Base64 encoded 12-byte SVK wrapping nonce")
+    new_svk_auth_tag: str = Field(..., description="Base64 encoded 16-byte SVK wrapping auth tag")
+
+class PasswordRotationResponse(BaseModel):
+    """Response confirming successful master password rotation."""
+    message: str = "Master password rotated successfully."

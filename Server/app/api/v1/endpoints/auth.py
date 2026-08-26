@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, status, HTTPException
 from datetime import datetime, timezone, timedelta
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.session import get_async_db
+from app.api.deps import get_current_user
 from app.db.models import User, AuthChallenge
 from sqlalchemy import select
 from app.core.config import settings
@@ -18,7 +19,9 @@ from app.schemas.auth import (
     PreflightRequest,
     PreflightResponse,
     VerifyChallengeRequest,
-    TokenResponse
+    TokenResponse,
+    PasswordRotationRequest,
+    PasswordRotationResponse,
 )
 
 # Secret key used server-side strictly to sign JWT access tokens (loaded from config/env)
@@ -268,3 +271,66 @@ async def verify_challenge(
         svk_nonce=base64.b64encode(user.svk_nonce).decode("utf-8"),
         svk_auth_tag=base64.b64encode(user.svk_auth_tag).decode("utf-8"),
     )
+
+@router.put(
+    "/rotate-password",
+    response_model= PasswordRotationResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Rotate master password and update wrapped SVK",
+)
+async def rotate_password(
+    payload: PasswordRotationRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_async_db),
+):
+    # 1. Decode Base64 payloads with explicit error catching
+    try:
+        raw_new_kdf_salt = base64.b64decode(payload.new_kdf_salt)
+        raw_new_encrypted_svk = base64.b64decode(payload.new_encrypted_svk)
+        raw_new_svk_nonce = base64.b64decode(payload.new_svk_nonce)
+        raw_new_svk_auth_tag = base64.b64decode(payload.new_svk_auth_tag)
+    except (binascii.Error, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid Base64 encoding in cryptographic fields.",
+        )
+    # 2. Strict byte-length bo=undary validations
+    if len(raw_new_kdf_salt) < 16:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="KDF salt must be at least 16 bytes.",
+        )
+    if len(raw_new_encrypted_svk) != 32:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Encrypted SVK must be exactly 32 bytes.",
+        )
+    if len(raw_new_svk_nonce) != 12:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="SVK nonce must be exactly 12 bytes.",
+        )
+    if len(raw_new_svk_auth_tag) != 16:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="SVK auth tag must be exactly 16 bytes.",
+        )
+
+    # 3. Update the User record in PostgreSQL
+    current_user.kdf_salt = raw_new_kdf_salt
+    current_user.kdf_iterations = payload .new_kdf_iterations
+    current_user.kdf_memory = payload.new_kdf_memory
+    current_user.kdf_parallelism = payload.new_kdf_parallelism
+    current_user.server_password_hash = payload.new_server_password_hash
+    current_user.encrypted_svk = raw_new_encrypted_svk
+    current_user.svk_nonce = raw_new_svk_nonce
+    current_user.svk_auth_tag = raw_new_svk_auth_tag
+
+    # 4. Commit updates atomically
+    await db.commit()
+    await db.refresh(current_user)
+
+    return PasswordRotationResponse
+   
+
+    

@@ -76,16 +76,17 @@ class User(Base, TimestampMixin):
 
     encrypted_svk: Mapped[bytes] = mapped_column(
         BYTEA,
-        nullable=True
+        nullable=False
     )
 
-    svk_nonce: Mapped[bytes] = mapped_column( 
-        nullable=True
+    svk_nonce: Mapped[bytes] = mapped_column(
+        BYTEA, 
+        nullable=False
     )
 
     svk_auth_tag:Mapped[bytes] =  mapped_column(
         BYTEA,
-        nullable=True
+        nullable=False
     )
     
   

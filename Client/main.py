@@ -263,10 +263,13 @@ def _interactive_vault_session(api: ApiClient, svk: bytes, user_email: str) -> N
                 _handle_search_vault(api=api, svk=svk, query=search_query)
             elif cmd_lower.startswith("generate") or cmd_lower == "gen":
                 _handle_generate_password(api=api, svk=svk)
+            elif cmd_lower in ["rotate-password", "rotate", "passwd"]:
+                _handle_rotate_password(api=api, svk=svk)
             else:
                 console.print(
                     f"[bold red]Unknown command:[/bold red] '{command}'. Type [bold cyan]help[/bold cyan] for available commands."
                 )
+                
 
         except (KeyboardInterrupt, EOFError):
             console.print(
@@ -646,8 +649,90 @@ def _handle_generate_password(api: ApiClient, svk: bytes)-> None:
             f"[bold red]Failed to save generated secret ({e.response.status_code}): {e.response.text}[/bold red]\n"
         )
         
+def _handle_rotate_password(api: ApiClient, svk: bytes)-> None:
+    """Interactively prompts for a new master password, derives new keys,
+    re-wraps the in-memory SVK, and updates the backend in O(1) time.
+    """
+    console.print(
+        Panel.fit(
+            "[bold yellow]Master Password Rotation (Zero-Knowledge O(1))[/bold yellow]\n"
+            "[dim]Your vault items will remain untouched and securely encrypted.[/dim]",
+            border_style="yellow",
+        )
+    )
+    new_password = Prompt.ask(
+        "[bold cyan]Enter new master password[/bold cyan]",
+        password=True,
+    )
+    confirm_password = Prompt.ask(
+        "[bold cyan]Confirm new master password[/bold cyan]",
+        password=True,
+    )
+    if new_password != confirm_password:
+        console.print(
+            "[bold red]❌ Error: Passwords do not match. Rotation aborted.[/bold red]"
+        )
+        return
+    if len(new_password) < 8:
+        console.print(
+            "[bold red]❌ Error: Master password must be at least 8 characters long.[/bold red]"
+        )
+        return
+    try:
+        with console.status(
+            "[bold green]Deriving new keys and re-wrapping SVK...[/bold green]"
+        ):
+            # 1. Generate fresh 16-byte KDF salt
+            new_salt = os.urandom(16)
+            new_salt_b64 = base64.b64encode(new_salt).decode("utf-8")
 
-        
+            # 2. Standard Argon2id parameters
+            kdf_iterations = 3
+            kdf_memory = 65536
+            kdf_parallelism = 4
+
+            # 3. Derive new MEK and new MAK
+            new_mek, new_mak = derive_master_keys(
+                master_password=new_password,
+                salt=new_salt,
+                time_cost=kdf_iterations,
+                memory_cost=kdf_memory,
+                parallelism=kdf_parallelism,
+            )
+            new_mak_b64 = base64.b64encode(new_mak).decode("utf-8")
+
+            # 4. Re-wrap the existing raw SVK under the new MEK
+            new_wrapped_bundle = encrypt_svk(mek=new_mek, svk=svk)
+
+        with console.status(
+            "[bold green]Updating credentials on server...[/bold green]"
+        ):
+            api.rotate_password(
+                new_kdf_salt_b64=new_salt_b64,
+                new_server_password_hash_b64=new_mak_b64,
+                new_encrypted_svk_b64=new_wrapped_bundle["encrypted_svk"],
+                new_svk_nonce_b64=new_wrapped_bundle["svk_nonce"],
+                new_svk_auth_tag_b64=new_wrapped_bundle["svk_auth_tag"],
+                new_kdf_memory=kdf_memory,
+                new_kdf_iterations=kdf_iterations,
+                new_kdf_parallelism=kdf_parallelism,
+            )
+        console.print(
+            "\n[bold green]✓ Master password rotated successfully![/bold green]"
+        )
+        console.print(
+            "[dim]Future logins will require your new master password.[/dim]\n"
+        )
+    except httpx.HTTPStatusError as e:
+        try:
+            detail = e.response.json().get("detail", e.response.text)
+        except Exception:
+            detail = e.response.text
+        console.print(
+            f"[bold red]❌ Rotation failed ({e.response.status_code}): {detail}[/bold red]"
+        )
+    except Exception as e:
+        console.print(f"[bold red]❌ An unexpected error occurred: {e}[/bold red]")
 
 def _print_help_table() -> None:
     """Displays available interactive commands."""
@@ -662,6 +747,7 @@ def _print_help_table() -> None:
     table.add_row("generate (or gen)", "Generate a CSPRNG password or Diceware passphrase")
     table.add_row("help", "Show this list of commands")
     table.add_row("exit / quit", "Purge keys from RAM and exit the application")
+    table.add_row("rotate (or passwd)","Rotate master password instantly via O(1) key re-wrapping")
     console.print(table)
     console.print()
 
