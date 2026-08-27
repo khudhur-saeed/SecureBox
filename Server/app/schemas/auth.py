@@ -1,4 +1,5 @@
 from pydantic import BaseModel, EmailStr, Field
+from typing import Optional
 
 
 class UserRegisterRequest(BaseModel):
@@ -12,6 +13,11 @@ class UserRegisterRequest(BaseModel):
     encrypted_svk: str = Field(...,description="Base64 encoded encrypted SVK")
     svk_nonce: str = Field(...,description="Base64 encoded 12-byte SVK nonce")
     svk_auth_tag: str = Field(...,description="Base64 encoded 16-byte SVK auth tag")
+    recovery_encrypted_svk: Optional[str] = Field(None, description="Base64 encoded SVK wrapped with REK")
+    recovery_svk_nonce: Optional[str] = Field(None, description="Base64 encoded 12-byte recovery SVK nonce")
+    recovery_svk_auth_tag: Optional[str] = Field(None, description="Base64 encoded 16-byte recovery SVK auth tag")
+    svk_commitment: Optional[str] = Field(None, description="Zero-Knowledge SVK Commitment")
+
 
 class UserRegisterResponse(BaseModel):
     """Schema returned after successful registration."""
@@ -58,3 +64,35 @@ class PasswordRotationRequest(BaseModel):
 class PasswordRotationResponse(BaseModel):
     """Response confirming successful master password rotation."""
     message: str = "Master password rotated successfully."
+
+class PreRecoverRequest(BaseModel):
+    email: EmailStr
+
+class PreRecoverResponse(BaseModel):
+    kdf_salt: str
+    kdf_memory: int
+    kdf_iterations: int
+    kdf_parallelism: int
+    recovery_encrypted_svk: str
+    recovery_svk_nonce: str
+    recovery_svk_auth_tag: str
+
+class CompleteRecoverRequest(BaseModel):
+    email: EmailStr
+    recovery_proof: str = Field(..., description="Base64 HMAC proof demonstrating local decryption of SVK")
+    new_kdf_salt: str
+    new_kdf_memory: int = Field(..., ge=65536)
+    new_kdf_iterations: int = Field(..., ge=3)
+    new_kdf_parallelism: int = Field(..., ge=1)
+    new_server_password_hash: str
+    new_encrypted_svk: str
+    new_svk_nonce: str
+    new_svk_auth_tag: str
+    
+    # Fresh REK-wrapped SVK
+    new_recovery_encrypted_svk: Optional[str] = None
+    new_recovery_svk_nonce: Optional[str] = None
+    new_recovery_svk_auth_tag: Optional[str] = None
+
+class CompleteRecoverResponse(BaseModel):
+    message: str

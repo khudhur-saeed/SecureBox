@@ -15,7 +15,18 @@ from rich.table import Table
 import typer
 
 from Client.api_client import ApiClient
-from Client.crypto import decrypt_vault_item, derive_master_keys, encrypt_vault_item, decrypt_svk, encrypt_svk
+from Client.crypto import (
+    decrypt_vault_item,
+    derive_master_keys, 
+    encrypt_vault_item, 
+    decrypt_svk, 
+    encrypt_svk,
+    generate_recovery_code, 
+    wrap_recovery_svk, 
+    derive_recovery_key,
+    unwrap_recovery_svk,
+    compute_svk_commitment,
+)
 from Client.generator import generate_passphrase, generate_password, calculate_entropy
 
 
@@ -87,6 +98,20 @@ def register(
                 svk=svk
             )
 
+            # Generate 256-bit Emergency Recovery Code & derive REK
+            recovery_code = generate_recovery_code()
+            rek = derive_recovery_key(
+                recovery_code=recovery_code,
+                salt=auth_salt,
+                time_cost=kdf_iterations,
+                memory_cost=kdf_memory,
+                parallelism=kdf_parallelism,
+            )
+
+            # Wrap same raw SVK under REK
+            recovery_wrapped_blob = wrap_recovery_svk(rek=rek, svk=svk)
+            svk_commitment_b64 = compute_svk_commitment(svk)
+
         with console.status("[bold green]Contacting server...[/bold green]"):
             api.register(
                 email=email,
@@ -98,11 +123,28 @@ def register(
                 encrypted_svk=encrypted_svk_blob["encrypted_svk"],
                 svk_nonce=encrypted_svk_blob["svk_nonce"],
                 svk_auth_tag=encrypted_svk_blob["svk_auth_tag"],
+                recovery_encrypted_svk_b64=recovery_wrapped_blob["recovery_encrypted_svk"],
+                recovery_svk_nonce_b64=recovery_wrapped_blob["recovery_svk_nonce"],
+                recovery_svk_auth_tag_b64=recovery_wrapped_blob["recovery_svk_auth_tag"],
+                svk_commitment_b64=svk_commitment_b64,
             )
 
         console.print(
             f"\n[bold green]✓ Account registered successfully for {email}![/bold green]"
         )
+        # Prominently display the Emergency Recovery Key
+        recovery_panel = Panel(
+            f"[bold yellow]{recovery_code}[/bold yellow]\n\n"
+            "[white]Save this key in a secure offline location (e.g., printed or password safe).\n"
+            "If you lose your Master Password, this is the [bold red]ONLY[/bold red] way to recover your vault data![/white]",
+            title="[bold red]⚠️ EMERGENCY RECOVERY KEY[/bold red]",
+            border_style="red",
+            expand=False,
+        )
+
+        console.print(recovery_panel)
+        Prompt.ask("\n[bold cyan]Press Enter once you have securely saved your recovery key[/bold cyan]")
+
         console.print(
             "[dim]You can now run [bold cyan]python -m Client.main login[/bold cyan] to access your vault.[/dim]"
         )
@@ -201,6 +243,139 @@ def login(
         console.print(
             f"[bold red]Authentication failed ({e.response.status_code}): {detail}[/bold red]"
         )
+        raise typer.Exit(code=1)
+    finally:
+        api.close()
+
+@app.command()
+def recover(
+    server_url: str = typer.Option(
+        "http://127.0.0.1:8000", "--url", "-u", help="Backend API base URL"
+    ),
+):
+    """Recovers a locked-out account using an Emergency Recovery Key."""
+    console.print(
+        Panel.fit(
+            "[bold red]SecureBox Account Emergency Recovery[/bold red]",
+            border_style="red",
+        )
+    )
+
+    email = typer.prompt("Enter your registered email").strip().lower()
+    recovery_code = typer.prompt("Enter your Emergency Recovery Key").strip()
+
+    if not email or not recovery_code:
+        console.print("[bold red]Error: Email and recovery code are required.[/bold red]")
+        raise typer.Exit(code=1)
+
+    api = ApiClient(base_url=server_url)
+
+    try:
+        # 1. Fetch recovery payload from backend
+        with console.status("[bold yellow]Fetching recovery payload from server...[/bold yellow]"):
+            rec_data = api.pre_recover(email=email)
+            kdf_salt = base64.b64decode(rec_data["kdf_salt"])
+            kdf_memory = rec_data.get("kdf_memory", 65536)
+            kdf_iterations = rec_data.get("kdf_iterations", 3)
+            kdf_parallelism = rec_data.get("kdf_parallelism", 4)
+
+        # 2. Derive REK and unwrap SVK locally
+        with console.status("[bold green]Deriving recovery key and decrypting vault key...[/bold green]"):
+            rek = derive_recovery_key(
+                recovery_code=recovery_code,
+                salt=kdf_salt,
+                time_cost=kdf_iterations,
+                memory_cost=kdf_memory,
+                parallelism=kdf_parallelism,
+            )
+            try:
+                svk = unwrap_recovery_svk(
+                    rek=rek,
+                    recovery_encrypted_svk_b64=rec_data["recovery_encrypted_svk"],
+                    recovery_svk_nonce_b64=rec_data["recovery_svk_nonce"],
+                    recovery_svk_auth_tag_b64=rec_data["recovery_svk_auth_tag"],
+                )
+            except Exception:
+                console.print(
+                    "[bold red]❌ Failed to decrypt vault key. The recovery code is invalid.[/bold red]"
+                )
+                raise typer.Exit(code=1)
+
+            # Compute Zero-Knowledge Proof
+            recovery_proof_b64 = compute_svk_commitment(svk)
+
+        console.print("\n[bold green]✓ Identity verified! Vault key successfully recovered in memory.[/bold green]\n")
+
+        # 3. Prompt for new Master Password
+        new_password = typer.prompt(
+            "Enter your NEW Master Password",
+            hide_input=True,
+            confirmation_prompt=True,
+        )
+
+        with console.status("[bold green]Deriving new keys and rotating credentials...[/bold green]"):
+            new_salt = os.urandom(16)
+            new_salt_b64 = base64.b64encode(new_salt).decode("utf-8")
+
+            new_mek, new_mak = derive_master_keys(
+                master_password=new_password,
+                salt=new_salt,
+                time_cost=kdf_iterations,
+                memory_cost=kdf_memory,
+                parallelism=kdf_parallelism,
+            )
+            new_mak_b64 = base64.b64encode(new_mak).decode("utf-8")
+
+            # Re-wrap SVK under new MEK
+            new_wrapped_svk = encrypt_svk(mek=new_mek, svk=svk)
+
+            # Rotate Recovery Key
+            new_recovery_code = generate_recovery_code()
+            new_rek = derive_recovery_key(
+                recovery_code=new_recovery_code,
+                salt=new_salt,
+                time_cost=kdf_iterations,
+                memory_cost=kdf_memory,
+                parallelism=kdf_parallelism,
+            )
+            new_recovery_blob = wrap_recovery_svk(rek=new_rek, svk=svk)
+
+        with console.status("[bold yellow]Submitting rotated credentials to server...[/bold yellow]"):
+            api.complete_recover(
+                email=email,
+                recovery_proof_b64=recovery_proof_b64,
+                new_kdf_salt_b64=new_salt_b64,
+                new_server_password_hash_b64=new_mak_b64,
+                new_encrypted_svk_b64=new_wrapped_svk["encrypted_svk"],
+                new_svk_nonce_b64=new_wrapped_svk["svk_nonce"],
+                new_svk_auth_tag_b64=new_wrapped_svk["svk_auth_tag"],
+                new_recovery_encrypted_svk_b64=new_recovery_blob["recovery_encrypted_svk"],
+                new_recovery_svk_nonce_b64=new_recovery_blob["recovery_svk_nonce"],
+                new_recovery_svk_auth_tag_b64=new_recovery_blob["recovery_svk_auth_tag"],
+                new_kdf_memory=kdf_memory,
+                new_kdf_iterations=kdf_iterations,
+                new_kdf_parallelism=kdf_parallelism,
+            )
+
+        console.print("\n[bold green]✓ Account recovered successfully! Your Master Password has been reset.[/bold green]\n")
+
+        recovery_panel = Panel(
+            f"[bold yellow]{new_recovery_code}[/bold yellow]\n\n"
+            "[white]Save your NEW Emergency Recovery Key securely offline.\n"
+            "Your previous recovery key is now invalid.[/white]",
+            title="[bold red]⚠️ NEW EMERGENCY RECOVERY KEY[/bold red]",
+            border_style="red",
+            expand=False,
+        )
+        console.print(recovery_panel)
+        Prompt.ask("\n[bold cyan]Press Enter once you have securely saved your new recovery key[/bold cyan]")
+
+    except httpx.HTTPStatusError as e:
+        try:
+            detail = e.response.json().get("detail", e.response.text)
+        except Exception:
+            detail = e.response.text
+        console.print(f"[bold red]Recovery failed ({e.response.status_code}): {detail}[/bold red]")
         raise typer.Exit(code=1)
     finally:
         api.close()

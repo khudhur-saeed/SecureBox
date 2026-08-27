@@ -29,7 +29,10 @@ class User(Base, TimestampMixin):
     __table_args__ = (
         CheckConstraint("OCTET_LENGTH(kdf_salt) >= 16", name="check_kdf_salt_length"),
         CheckConstraint("OCTET_LENGTH(svk_nonce) = 12", name="check_svk_nonce_length"),
-        CheckConstraint("OCTET_LENGTH(svk_auth_tag) = 16", name="check_svk_auth_tag_length"),  
+        CheckConstraint("OCTET_LENGTH(svk_auth_tag) = 16", name="check_svk_auth_tag_length"),
+        CheckConstraint("recovery_svk_nonce IS NULL OR OCTET_LENGTH(recovery_svk_nonce) = 12", name="check_recovery_svk_nonce"),
+        CheckConstraint("recovery_svk_auth_tag IS NULL OR OCTET_LENGTH(recovery_svk_auth_tag) = 16", name="check_recovery_svk_auth_tag"),
+        CheckConstraint("svk_commitment IS NULL OR OCTET_LENGTH(svk_commitment) = 32", name="check_svk_commitment_length"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -84,11 +87,30 @@ class User(Base, TimestampMixin):
         nullable=False
     )
 
-    svk_auth_tag:Mapped[bytes] =  mapped_column(
+    svk_auth_tag: Mapped[bytes] =  mapped_column(
         BYTEA,
         nullable=False
     )
-    
+
+    recovery_encrypted_svk: Mapped[Optional[bytes]] = mapped_column(
+        BYTEA,
+        nullable=True,
+    )
+
+    recovery_svk_nonce: Mapped[Optional[bytes]] = mapped_column(
+        BYTEA,
+        nullable=True,
+    )
+
+    recovery_svk_auth_tag: Mapped[Optional[bytes]] = mapped_column(
+        BYTEA,
+        nullable=True,
+    )
+
+    svk_commitment: Mapped[Optional[bytes]] = mapped_column(
+        BYTEA, 
+        nullable=True,
+    )
   
     auth_challenges: Mapped[List["AuthChallenge"]] = relationship(
         back_populates="user", 

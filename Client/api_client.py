@@ -23,6 +23,48 @@ class ApiClient:
         response.raise_for_status()
         return response.json()
 
+    def pre_recover(self, email: str) -> dict:
+        """Fetches recovery payload and KDF parameters for locked-out user."""
+        response = self.client.post("/api/v1/auth/pre-recover", json={"email": email})
+        response.raise_for_status()
+        return response.json()
+
+    def complete_recover(
+        self,
+        email: str,
+        recovery_proof_b64: str,
+        new_kdf_salt_b64: str,
+        new_server_password_hash_b64: str,
+        new_encrypted_svk_b64: str,
+        new_svk_nonce_b64: str,
+        new_svk_auth_tag_b64: str,
+        new_recovery_encrypted_svk_b64: Optional[str] = None,
+        new_recovery_svk_nonce_b64: Optional[str] = None,
+        new_recovery_svk_auth_tag_b64: Optional[str] = None,
+        new_kdf_memory: int = 65536,
+        new_kdf_iterations: int = 3,
+        new_kdf_parallelism: int = 4,
+    ) -> dict:
+        """Submits proof and newly rotated master key envelopes."""
+        payload = {
+            "email": email,
+            "recovery_proof": recovery_proof_b64,
+            "new_kdf_salt": new_kdf_salt_b64,
+            "new_server_password_hash": new_server_password_hash_b64,
+            "new_encrypted_svk": new_encrypted_svk_b64,
+            "new_svk_nonce": new_svk_nonce_b64,
+            "new_svk_auth_tag": new_svk_auth_tag_b64,
+            "new_recovery_encrypted_svk": new_recovery_encrypted_svk_b64,
+            "new_recovery_svk_nonce": new_recovery_svk_nonce_b64,
+            "new_recovery_svk_auth_tag": new_recovery_svk_auth_tag_b64,
+            "new_kdf_memory": new_kdf_memory,
+            "new_kdf_iterations": new_kdf_iterations,
+            "new_kdf_parallelism": new_kdf_parallelism,
+        }
+        response = self.client.post("/api/v1/auth/complete-recover", json=payload)
+        response.raise_for_status()
+        return response.json()
+
     def register(
         self,
         email: str,
@@ -31,13 +73,17 @@ class ApiClient:
         encrypted_svk:str,
         svk_nonce:str,
         svk_auth_tag:str,
+        recovery_encrypted_svk_b64: Optional[str] = None,
+        recovery_svk_nonce_b64: Optional[str] = None,
+        recovery_svk_auth_tag_b64: Optional[str] = None,
+        svk_commitment_b64: Optional[str] = None,
         kdf_memory: int = 65536,
         kdf_iterations: int = 3,
         kdf_parallelism: int = 4,
     ) -> Dict[str, Any]:
         """
-        Registers a new user account with their public salt, KDF parameters,
-        and derived MAK/server authentication key.
+        Registers a new user with KDF parameters, primary wrapped SVK, 
+        and optional emergency recovery SVK bundle.
         """
         payload = {
             "email": email,
@@ -46,6 +92,10 @@ class ApiClient:
             "kdf_iterations": kdf_iterations,
             "kdf_parallelism": kdf_parallelism,
             "server_password_hash": server_password_hash_b64,
+            "recovery_encrypted_svk": recovery_encrypted_svk_b64,
+            "svk_commitment": svk_commitment_b64,
+            "recovery_svk_nonce": recovery_svk_nonce_b64,
+            "recovery_svk_auth_tag": recovery_svk_auth_tag_b64,
             "encrypted_svk":encrypted_svk,
             "svk_nonce":svk_nonce,
             "svk_auth_tag":svk_auth_tag,

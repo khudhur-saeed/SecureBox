@@ -2,11 +2,14 @@ import os, base64
 from typing import Tuple
 from argon2.low_level import hash_secret_raw, Type 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+import hmac
+import hashlib
 
 
 DEFAULT_TIME_COST = 3
 DEFAULT_MEMORY_COST = 65536  # 64 MiB in KiB
 DEFAULT_PARALLELISM = 4
+SVK_COMMITMENT_MESSAGE = b"securebox-svk-commitment-v2"
 
 def derive_master_keys(
     master_password: str,
@@ -160,3 +163,89 @@ def decrypt_svk(mek:bytes, svk_nonce_b64:str, svk_auth_tag_b64:str, encrypted_sv
     )
 
     return svk_raw
+
+
+def generate_recovery_code()->str:
+    """
+    Generates a 256-bit high-entropy emergency recovery code formatted 
+    into hyphen-separated 4-character chunks for human readability.
+    """
+    
+    raw_bytes = os.urandom(32)
+    b32_str = base64.b32encode(raw_bytes).decode('utf-8').rstrip("=")
+
+    chunks = [ b32_str[i:i+4] for i in range(0, len(b32_str), 4)]
+    return "-".join(chunks)
+
+def derive_recovery_key(
+    recovery_code: str,
+    salt: bytes,
+    time_cost: int = 3,
+    memory_cost: int = 65536,
+    parallelism: int = 4,
+) -> bytes:
+    """
+    Derives a 256-bit Recovery Encryption Key (REK) from the emergency recovery code using Argon2id.
+    """
+    # Normalize: strip spaces, hyphens, and convert to upper case
+    normalized_code = recovery_code.replace("-", "").replace(" ", "").strip().upper()
+
+    rek = hash_secret_raw(
+        secret=normalized_code.encode("utf-8"),
+        salt=salt,
+        time_cost=time_cost,
+        memory_cost=memory_cost,
+        parallelism=parallelism,
+        hash_len=32,
+        type=Type.ID,
+    )
+    return rek
+
+
+def wrap_recovery_svk(rek: bytes, svk: bytes) -> dict:
+    """
+    Wraps (encrypts) the Symmetric Vault Key under the Recovery Encryption Key (REK) via AES-256-GCM.
+    Returns Base64-encoded strings for network transport.
+    """
+    nonce = os.urandom(12)
+    aesgcm = AESGCM(rek)
+    encrypted_blob = aesgcm.encrypt(nonce=nonce, data=svk, associated_data=None)
+
+    ciphertext = encrypted_blob[:-16]
+    auth_tag = encrypted_blob[-16:]
+
+    return {
+        "recovery_encrypted_svk": base64.b64encode(ciphertext).decode("utf-8"),
+        "recovery_svk_nonce": base64.b64encode(nonce).decode("utf-8"),
+        "recovery_svk_auth_tag": base64.b64encode(auth_tag).decode("utf-8"),
+    }
+
+def unwrap_recovery_svk(
+    rek: bytes,
+    recovery_encrypted_svk_b64: str,
+    recovery_svk_nonce_b64: str,
+    recovery_svk_auth_tag_b64: str,
+) -> bytes:
+    """
+    Unwraps (decrypts) the Symmetric Vault Key from the recovery payload using the REK.
+    """
+    ciphertext = base64.b64decode(recovery_encrypted_svk_b64)
+    nonce = base64.b64decode(recovery_svk_nonce_b64)
+    auth_tag = base64.b64decode(recovery_svk_auth_tag_b64)
+
+    full_payload = ciphertext + auth_tag
+    aesgcm = AESGCM(rek)
+
+    return aesgcm.decrypt(nonce=nonce, data=full_payload, associated_data=None)
+
+def compute_svk_commitment(svk: bytes) -> str:
+    """
+    Computes a Zero-Knowledge ownership commitment over the SVK using HMAC-SHA256.
+    Returns a Base64-encoded string.
+    """
+    commitment_bytes = hmac.new(
+        key=svk,
+        msg=SVK_COMMITMENT_MESSAGE,
+        digestmod=hashlib.sha256,
+    ).digest()
+    return base64.b64encode(commitment_bytes).decode("utf-8")

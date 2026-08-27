@@ -22,6 +22,10 @@ from app.schemas.auth import (
     TokenResponse,
     PasswordRotationRequest,
     PasswordRotationResponse,
+    PreRecoverResponse,
+    PreRecoverRequest,
+    CompleteRecoverRequest,
+    CompleteRecoverResponse,
 )
 
 # Secret key used server-side strictly to sign JWT access tokens (loaded from config/env)
@@ -84,6 +88,40 @@ async def register_user(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Encrypted SVK must be exactly 32 bytes",
         )                                              
+
+    raw_recovery_svk = None
+    raw_recovery_nonce = None
+    raw_recovery_auth_tag = None
+
+    if payload.recovery_encrypted_svk and payload.recovery_svk_nonce and payload.recovery_svk_auth_tag:
+        try:
+            raw_recovery_svk = base64.b64decode(payload.recovery_encrypted_svk)
+            raw_recovery_nonce = base64.b64decode(payload.recovery_svk_nonce)
+            raw_recovery_auth_tag = base64.b64decode(payload.recovery_svk_auth_tag)
+        except (binascii.Error, ValueError):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Invalid Base64 formatting for recovery cryptographic fields.",
+            )
+        if len(raw_recovery_nonce) != 12:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Recovery SVK nonce must be exactly 12 bytes.",
+            )
+        if len(raw_recovery_auth_tag) != 16:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Recovery SVK auth tag must be exactly 16 bytes.",
+            )
+        if len(raw_recovery_svk) != 32:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Recovery encrypted SVK must be exactly 32 bytes.",
+            )
+
+    raw_svk_commitment = None
+    if payload.svk_commitment:
+        raw_svk_commitment = base64.b64decode(payload.svk_commitment)
     
     # Line 5: Instantiate the User ORM model
     new_user = User(
@@ -96,9 +134,13 @@ async def register_user(
         encrypted_svk=raw_encrypted_svk,
         svk_nonce=raw_svk_nonce,
         svk_auth_tag=raw_svk_auth_tag,
+        recovery_encrypted_svk=raw_recovery_svk,
+        recovery_svk_nonce=raw_recovery_nonce,
+        recovery_svk_auth_tag=raw_recovery_auth_tag,
+        svk_commitment=raw_svk_commitment,
     )
 
-    # Line 5: Persist to PostgreSQL asynchronously
+    # Line 6: Persist to PostgreSQL asynchronously
     db.add(new_user)
     await db.commit()
     await db.refresh(new_user)
@@ -318,7 +360,7 @@ async def rotate_password(
 
     # 3. Update the User record in PostgreSQL
     current_user.kdf_salt = raw_new_kdf_salt
-    current_user.kdf_iterations = payload .new_kdf_iterations
+    current_user.kdf_iterations = payload.new_kdf_iterations
     current_user.kdf_memory = payload.new_kdf_memory
     current_user.kdf_parallelism = payload.new_kdf_parallelism
     current_user.server_password_hash = payload.new_server_password_hash
@@ -330,7 +372,125 @@ async def rotate_password(
     await db.commit()
     await db.refresh(current_user)
 
-    return PasswordRotationResponse
+    return PasswordRotationResponse()
    
 
+@router.post(
+    "/pre-recover",
+    response_model=PreRecoverResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Fetch parameters for emergency recovery",
+)
+async def pre_recover(
+    payload: PreRecoverRequest,
+    db: AsyncSession = Depends(get_async_db),
+):
+    query = select(User).where(User.email == payload.email)
+    result = await db.execute(query)
+    user = result.scalar_one_or_none()
+
+    if (
+        not user 
+        or not user.recovery_encrypted_svk 
+        or not user.recovery_svk_nonce 
+        or not user.recovery_svk_auth_tag
+    ):
+        return PreRecoverResponse(
+            kdf_salt=base64.b64encode(b"dummy_salt_bytes_16!").decode("utf-8"),
+            kdf_memory=65536,
+            kdf_iterations=3,
+            kdf_parallelism=4,
+            recovery_encrypted_svk=base64.b64encode(os.urandom(32)).decode("utf-8"),
+            recovery_svk_nonce=base64.b64encode(os.urandom(12)).decode("utf-8"),
+            recovery_svk_auth_tag=base64.b64encode(os.urandom(16)).decode("utf-8"),
+        )
+
+    return PreRecoverResponse(
+        kdf_salt=base64.b64encode(user.kdf_salt).decode("utf-8"),
+        kdf_memory=user.kdf_memory,
+        kdf_iterations=user.kdf_iterations,
+        kdf_parallelism=user.kdf_parallelism,
+        recovery_encrypted_svk=base64.b64encode(user.recovery_encrypted_svk).decode("utf-8"),
+        recovery_svk_nonce=base64.b64encode(user.recovery_svk_nonce).decode("utf-8"),
+        recovery_svk_auth_tag=base64.b64encode(user.recovery_svk_auth_tag).decode("utf-8"),
+    )
+
+@router.post(
+    "/complete-recover",
+    response_model=CompleteRecoverResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Verify Zero-Knowledge proof and apply new credentials",
+)
+async def complete_recover(
+    payload: CompleteRecoverRequest,
+    db: AsyncSession = Depends(get_async_db),
+):
+    query = select(User).where(User.email == payload.email)
+    result = await db.execute(query)
+    user = result.scalar_one_or_none()
+
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found.",
+        )
     
+    # 1. Zero-Knowledge Cryptographic Proof Verification
+    if not user.svk_commitment:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account recovery is not configured for this account.",
+        )
+
+    try:
+        raw_proof = base64.b64decode(payload.recovery_proof)
+    except (binascii.Error, ValueError):
+        raise HTTPException(status_code=422, detail="Invalid Base64 proof format.")
+
+    # Constant-time comparison to prevent timing attacks
+    if not hmac.compare_digest(raw_proof, user.svk_commitment):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid cryptographic recovery proof. Account recovery rejected.",
+        )
+
+    # 2. Decode & validate new primary cryptographic material
+    try:
+        raw_new_salt = base64.b64decode(payload.new_kdf_salt)
+        raw_new_svk = base64.b64decode(payload.new_encrypted_svk)
+        raw_new_svk_nonce = base64.b64decode(payload.new_svk_nonce)
+        raw_new_auth_tag = base64.b64decode(payload.new_svk_auth_tag)
+    except (binascii.Error, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid Base64 formatting for new cryptographic fields.",
+        )
+
+    if len(raw_new_salt) < 16 or len(raw_new_svk_nonce) != 12 or len(raw_new_auth_tag) != 16 or len(raw_new_svk) != 32:
+        raise HTTPException(status_code=422, detail="Cryptographic boundary validation failed.")
+
+    # 3. Decode & update fresh recovery material (if rotated)
+    if payload.new_recovery_encrypted_svk and payload.new_recovery_svk_nonce and payload.new_recovery_svk_auth_tag:
+        try:
+            user.recovery_encrypted_svk = base64.b64decode(payload.new_recovery_encrypted_svk)
+            user.recovery_svk_nonce = base64.b64decode(payload.new_recovery_svk_nonce)
+            user.recovery_svk_auth_tag = base64.b64decode(payload.new_recovery_svk_auth_tag)
+        except (binascii.Error, ValueError):
+            raise HTTPException(status_code=422, detail="Invalid Base64 for recovery fields.")
+
+    # 4. Atomically apply password & key rotation
+    user.kdf_salt = raw_new_salt
+    user.kdf_memory = payload.new_kdf_memory
+    user.kdf_iterations = payload.new_kdf_iterations
+    user.kdf_parallelism = payload.new_kdf_parallelism
+    user.server_password_hash = payload.new_server_password_hash
+    user.encrypted_svk = raw_new_svk
+    user.svk_nonce = raw_new_svk_nonce
+    user.svk_auth_tag = raw_new_auth_tag
+
+    await db.commit()
+    await db.refresh(user)
+
+    return CompleteRecoverResponse(
+        message="Account successfully recovered and new master credentials set."
+    )
