@@ -105,7 +105,13 @@ class ApiClient:
         return response.json()
 
     def login(self, email: str, encrypted_challenge: str) -> dict:
-        """Authenticates using the derived MAK, retrieves JWT access token, and sets session header."""
+        """Authenticates using the derived MAK.
+
+        Returns the raw JSON response dict.  When 2FA is NOT enabled the
+        response contains ``access_token`` and the SVK payload; when 2FA IS
+        enabled the response contains ``requires_2fa`` and ``temp_token``.
+        The caller must inspect the dict to decide the next step.
+        """
         payload = {
             "email": email,
             "auth_response": encrypted_challenge,
@@ -113,9 +119,54 @@ class ApiClient:
         response = self.client.post("/api/v1/auth/verify-challenge", json=payload)
         response.raise_for_status()
         data = response.json()
-        token = data["access_token"]
-        self.access_token = token
-        self.client.headers.update({"Authorization": f"Bearer {token}"})
+
+        # Only set the session header when a full access token is present
+        token = data.get("access_token")
+        if token:
+            self.access_token = token
+            self.client.headers.update({"Authorization": f"Bearer {token}"})
+
+        return data
+
+    # --------------------------------------------------------------------------
+    # Two-Factor Authentication (TOTP) Endpoints
+    # --------------------------------------------------------------------------
+
+    def setup_2fa(self) -> dict:
+        """Generates a new TOTP secret and returns the configuration URI."""
+        response = self.client.post("/api/v1/auth/2fa/setup")
+        response.raise_for_status()
+        return response.json()
+
+    def enable_2fa(self, code: str) -> dict:
+        """Validates the first TOTP code and activates 2FA on the account."""
+        response = self.client.post("/api/v1/auth/2fa/enable", json={"code": code})
+        response.raise_for_status()
+        return response.json()
+
+    def disable_2fa(self, code: str) -> dict:
+        """Validates the current TOTP code and deactivates 2FA on the account."""
+        response = self.client.post("/api/v1/auth/2fa/disable", json={"code": code})
+        response.raise_for_status()
+        return response.json()
+
+    def verify_2fa_login(self, temp_token: str, code: str) -> dict:
+        """Completes Phase 2 of the 2FA login handshake.
+
+        Submits the short-lived ``temp_token`` alongside the 6-digit TOTP
+        ``code`` and returns the full session JWT + encrypted SVK payload.
+        """
+        payload = {"temp_token": temp_token, "code": code}
+        response = self.client.post("/api/v1/auth/2fa/verify-login", json=payload)
+        response.raise_for_status()
+        data = response.json()
+
+        # Promote to an authenticated session
+        token = data.get("access_token")
+        if token:
+            self.access_token = token
+            self.client.headers.update({"Authorization": f"Bearer {token}"})
+
         return data
 
     # --------------------------------------------------------------------------
@@ -189,6 +240,3 @@ class ApiClient:
         response = self.client.put("/api/v1/auth/rotate-password", json=payload)
         response.raise_for_status()
         return response.json()
-
-
-    

@@ -1,7 +1,7 @@
 import uuid 
 from datetime import datetime, timezone 
 from typing import List, Optional
-from sqlalchemy import String, DateTime, ForeignKey, Integer, CheckConstraint 
+from sqlalchemy import String, DateTime, ForeignKey, Integer, CheckConstraint, Boolean, text
 from sqlalchemy.orm import relationship, Mapped, mapped_column
 from sqlalchemy.dialects.postgresql import UUID, BYTEA 
 from app.db.base import Base 
@@ -111,7 +111,25 @@ class User(Base, TimestampMixin):
         BYTEA, 
         nullable=True,
     )
-  
+
+    totp_secret: Mapped[Optional[str]] = mapped_column(
+        String(64),
+        nullable=True,
+    )
+
+    is_totp_enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("false"),
+        nullable=False,
+    )
+
+    last_totp_step: Mapped[int] = mapped_column(
+        Integer,
+        nullable=True,
+    )
+
+    
     auth_challenges: Mapped[List["AuthChallenge"]] = relationship(
         back_populates="user", 
         cascade="all, delete-orphan"

@@ -219,9 +219,28 @@ def login(
             challenge_signature
         ).decode("utf-8")
 
-        # Step 3: Server authentication
+        # Step 3: Server authentication (Phase 1)
         with console.status("[bold yellow]Authenticating session...[/bold yellow]"):
             login_data = api.login(email=email, encrypted_challenge=challenge_signature_b64)
+
+        # Step 3b: Two-Factor Authentication handshake (Phase 2)
+        if login_data.get("requires_2fa"):
+            console.print(
+                "\n[bold yellow]🔐 Two-factor authentication is required for this account.[/bold yellow]"
+            )
+            totp_code = Prompt.ask("[bold cyan]Enter 6-digit 2FA code[/bold cyan]").strip()
+            if not totp_code or len(totp_code) != 6:
+                console.print("[bold red]Error: A 6-digit code is required.[/bold red]")
+                raise typer.Exit(code=1)
+
+            with console.status("[bold yellow]Verifying 2FA code...[/bold yellow]"):
+                login_data = api.verify_2fa_login(
+                    temp_token=login_data["temp_token"],
+                    code=totp_code,
+                )
+
+        # Step 4: Decrypt SVK from the final session response
+        with console.status("[bold yellow]Decrypting vault key...[/bold yellow]"):
             svk = decrypt_svk(
                 mek=mek,
                 svk_nonce_b64=login_data["svk_nonce"],
@@ -440,11 +459,14 @@ def _interactive_vault_session(api: ApiClient, svk: bytes, user_email: str) -> N
                 _handle_generate_password(api=api, svk=svk)
             elif cmd_lower in ["rotate-password", "rotate", "passwd"]:
                 _handle_rotate_password(api=api, svk=svk)
+            elif cmd_lower == "2fa setup":
+                _handle_2fa_setup(api=api)
+            elif cmd_lower == "2fa disable":
+                _handle_2fa_disable(api=api)
             else:
                 console.print(
                     f"[bold red]Unknown command:[/bold red] '{command}'. Type [bold cyan]help[/bold cyan] for available commands."
                 )
-                
 
         except (KeyboardInterrupt, EOFError):
             console.print(
@@ -909,6 +931,101 @@ def _handle_rotate_password(api: ApiClient, svk: bytes)-> None:
     except Exception as e:
         console.print(f"[bold red]❌ An unexpected error occurred: {e}[/bold red]")
 
+def _handle_2fa_setup(api: ApiClient) -> None:
+    """Walks the user through TOTP 2FA setup: generates secret, shows QR code, and activates."""
+    try:
+        import io
+        import qrcode
+
+        with console.status("[bold green]Generating TOTP secret...[/bold green]"):
+            setup_data = api.setup_2fa()
+
+        secret = setup_data["secret"]
+        otpauth_uri = setup_data["otpauth_uri"]
+
+        # Render scannable QR code in the terminal
+        qr = qrcode.QRCode(
+            error_correction=qrcode.constants.ERROR_CORRECT_M,
+            box_size=1,
+            border=2,
+        )
+        qr.add_data(otpauth_uri)
+        qr.make(fit=True)
+
+        # Capture the ASCII art into a string buffer
+        qr_buffer = io.StringIO()
+        qr.print_ascii(out=qr_buffer, invert=True)
+        qr_text = qr_buffer.getvalue()
+
+        console.print(
+            Panel(
+                qr_text,
+                title="[bold cyan]📱 Scan this QR code with your authenticator app[/bold cyan]",
+                border_style="cyan",
+                expand=False,
+            )
+        )
+
+        setup_panel = Panel(
+            f"[bold white]Secret Key:[/bold white] [bold yellow]{secret}[/bold yellow]\n\n"
+            f"[bold white]OTPAuth URI:[/bold white]\n[dim]{otpauth_uri}[/dim]\n\n"
+            "[white]Or manually enter the secret key above into your authenticator app\n"
+            "(e.g., Google Authenticator, Bitwarden, Authy).[/white]",
+            title="[bold cyan]🔐 Manual Entry Fallback[/bold cyan]",
+            border_style="dim cyan",
+            expand=False,
+        )
+        console.print(setup_panel)
+
+        code = Prompt.ask(
+            "\n[bold cyan]Enter the 6-digit code from your authenticator app to verify[/bold cyan]"
+        ).strip()
+
+        if not code or len(code) != 6:
+            console.print("[bold red]Error: A 6-digit verification code is required.[/bold red]\n")
+            return
+
+        with console.status("[bold green]Verifying code and activating 2FA...[/bold green]"):
+            result = api.enable_2fa(code=code)
+
+        console.print(f"\n[bold green]✓ {result.get('message', 'Two-factor authentication enabled!')}[/bold green]\n")
+
+    except httpx.HTTPStatusError as e:
+        try:
+            detail = e.response.json().get("detail", e.response.text)
+        except Exception:
+            detail = e.response.text
+        console.print(f"[bold red]2FA setup failed ({e.response.status_code}): {detail}[/bold red]\n")
+    except Exception as e:
+        console.print(f"[bold red]An unexpected error occurred: {e}[/bold red]\n")
+
+
+def _handle_2fa_disable(api: ApiClient) -> None:
+    """Prompts for a TOTP code and disables 2FA on the account."""
+    try:
+        code = Prompt.ask(
+            "[bold cyan]Enter your current 6-digit 2FA code to disable[/bold cyan]"
+        ).strip()
+
+        if not code or len(code) != 6:
+            console.print("[bold red]Error: A 6-digit verification code is required.[/bold red]\n")
+            return
+
+        with console.status("[bold yellow]Verifying code and deactivating 2FA...[/bold yellow]"):
+            result = api.disable_2fa(code=code)
+
+        console.print(f"\n[bold green]✓ {result.get('message', 'Two-factor authentication disabled.')}[/bold green]\n")
+
+    except httpx.HTTPStatusError as e:
+        try:
+            detail = e.response.json().get("detail", e.response.text)
+        except Exception:
+            detail = e.response.text
+        console.print(f"[bold red]2FA disable failed ({e.response.status_code}): {detail}[/bold red]\n")
+    except Exception as e:
+        console.print(f"[bold red]An unexpected error occurred: {e}[/bold red]\n")
+
+
 def _print_help_table() -> None:
     """Displays available interactive commands."""
     table = Table(title="Available Interactive Commands", show_header=True)
@@ -920,9 +1037,11 @@ def _print_help_table() -> None:
     table.add_row("search [query]", "Search vault items in memory by keyword")
     table.add_row("delete <id>", "Delete an item permanently by its UUID")
     table.add_row("generate (or gen)", "Generate a CSPRNG password or Diceware passphrase")
+    table.add_row("rotate (or passwd)", "Rotate master password instantly via O(1) key re-wrapping")
+    table.add_row("2fa setup", "Set up TOTP two-factor authentication")
+    table.add_row("2fa disable", "Disable two-factor authentication")
     table.add_row("help", "Show this list of commands")
     table.add_row("exit / quit", "Purge keys from RAM and exit the application")
-    table.add_row("rotate (or passwd)","Rotate master password instantly via O(1) key re-wrapping")
     console.print(table)
     console.print()
 

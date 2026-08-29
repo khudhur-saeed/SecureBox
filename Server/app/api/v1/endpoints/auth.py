@@ -6,6 +6,7 @@ from app.api.deps import get_current_user
 from app.db.models import User, AuthChallenge
 from sqlalchemy import select
 from app.core.config import settings
+from app.core.totp import verify_totp_code
 import base64
 import binascii
 import hmac
@@ -26,6 +27,19 @@ from app.schemas.auth import (
     PreRecoverRequest,
     CompleteRecoverRequest,
     CompleteRecoverResponse,
+    LoginResponse,
+    TwoFactorLoginRequest,
+    TwoFactorRequiredResponse,
+)
+from app.core.totp import (
+    generate_totp_secret,
+    get_totp_uri,
+    verify_totp_code,
+)
+from app.schemas.auth import (
+    TwoFactorSetupResponse,
+    TwoFactorVerifyRequest,
+    TwoFactorStatusResponse,
 )
 
 # Secret key used server-side strictly to sign JWT access tokens (loaded from config/env)
@@ -235,9 +249,9 @@ async def preflight_challenge(
 
 @router.post(
     "/verify-challenge",
-    response_model=TokenResponse,
+    response_model=LoginResponse,
     status_code=status.HTTP_200_OK,
-    summary="Verify challenge response and issue JWT access token"
+    summary="Verify challenge response and issue JWT access token (or 2FA handshake)"
 )
 async def verify_challenge(
     payload: VerifyChallengeRequest,
@@ -292,7 +306,25 @@ async def verify_challenge(
     # Line 6: Delete the used challenge nonce to prevent replay attacks.
     await db.delete(stored_challenge)
     await db.commit()
-    
+
+    # ── 2FA Branch ────────────────────────────────────────────────────────
+    # If the user has TOTP enabled, return a short-lived temp_token instead
+    # of the full session token. The client must complete Phase 2 via
+    # POST /auth/2fa/verify-login.
+    if user.is_totp_enabled:
+        temp_token_payload = {
+            "sub": str(user.id),
+            "scope": "2fa_pending",
+            "exp": now + timedelta(seconds=180),  # 3-minute TTL
+            "iat": now,
+        }
+        temp_token = jwt.encode(temp_token_payload, JWT_SECRET_KEY, algorithm=JWT_ALGORITHM)
+        return TwoFactorRequiredResponse(
+            requires_2fa=True,
+            temp_token=temp_token,
+        )
+
+    # ── Standard (non-2FA) path ───────────────────────────────────────────
     # Line 7: Create JWT payload and sign token
     token_expires_in = 3600  # Token valid for 1 hour (3600 seconds)
     token_payload = {
@@ -493,4 +525,203 @@ async def complete_recover(
 
     return CompleteRecoverResponse(
         message="Account successfully recovered and new master credentials set."
+    )
+
+@router.post(
+    "/2fa/setup",
+    response_model=TwoFactorSetupResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Generate TOTP secret and QR URI for 2FA onboarding",
+)
+async def setup_two_factor(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Generates a new Base32 TOTP secret and returns the configuration URI."""
+    secret = generate_totp_secret()
+    otpauth_uri = get_totp_uri(secret_b32=secret, account_email=current_user.email)
+
+    current_user.totp_secret = secret
+    current_user.is_totp_enabled = False
+    current_user.last_totp_step = None
+
+    await db.commit()
+    await db.refresh(current_user)
+
+    return TwoFactorSetupResponse(
+        secret=secret,
+        otpauth_uri=otpauth_uri,
+    )
+
+@router.post(
+    "/2fa/enable",
+    response_model=TwoFactorStatusResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Verify code and activate 2FA",
+)
+async def enable_two_factor(
+    payload: TwoFactorVerifyRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Validates the first TOTP code to confirm authenticator setup and enables 2FA."""
+    if not current_user.totp_secret:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="2FA setup has not been initiated. Call /auth/2fa/setup first.",
+        )
+
+    is_valid, matched_step = verify_totp_code(
+        secret_b32=current_user.totp_secret,
+        submitted_code=payload.code,
+        last_consumed_step=current_user.last_totp_step,
+    )
+
+    if not is_valid or matched_step is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or expired verification code.",
+        )
+
+    current_user.is_totp_enabled = True
+    current_user.last_totp_step = matched_step
+
+    await db.commit()
+    await db.refresh(current_user)
+
+    return TwoFactorStatusResponse(
+        message="Two-factor authentication successfully enabled.",
+        is_totp_enabled=True,
+    )
+
+@router.post(
+    "/2fa/disable",
+    response_model=TwoFactorStatusResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Deactivate 2FA with verification code",
+)
+async def disable_two_factor(
+    payload: TwoFactorVerifyRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Validates the current TOTP code and disables 2FA on the account."""
+    if not current_user.is_totp_enabled or not current_user.totp_secret:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="2FA is not currently enabled on this account.",
+        )
+
+    is_valid, matched_step = verify_totp_code(
+        secret_b32=current_user.totp_secret,
+        submitted_code=payload.code,
+        last_consumed_step=current_user.last_totp_step,
+    )
+
+    if not is_valid or matched_step is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid verification code. Unable to disable 2FA.",
+        )
+
+    current_user.is_totp_enabled = False
+    current_user.totp_secret = None
+    current_user.last_totp_step = None
+
+    await db.commit()
+    await db.refresh(current_user)
+
+    return TwoFactorStatusResponse(
+        message="Two-factor authentication successfully disabled.",
+        is_totp_enabled=False,
+    )
+
+@router.post(
+    "/2fa/verify-login",
+    response_model=TokenResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Complete 2FA login by verifying TOTP code against temp_token",
+)
+async def verify_2fa_login(
+    payload: TwoFactorLoginRequest,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Phase 2 of the 2FA login handshake.
+
+    Validates the short-lived temp_token issued by /verify-challenge,
+    verifies the submitted TOTP code, updates the replay-protection
+    counter, and issues the full-session JWT + encrypted SVK payload.
+    """
+    # 1. Decode and validate the temporary 2FA-pending token
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid or expired 2FA token.",
+    )
+    try:
+        temp_payload = jwt.decode(
+            payload.temp_token,
+            JWT_SECRET_KEY,
+            algorithms=[JWT_ALGORITHM],
+        )
+    except jwt.PyJWTError:
+        raise credentials_exception
+
+    # 2. Verify scope claim is exactly "2fa_pending"
+    if temp_payload.get("scope") != "2fa_pending":
+        raise credentials_exception
+
+    user_id_str = temp_payload.get("sub")
+    if not user_id_str:
+        raise credentials_exception
+
+    # 3. Load user and verify 2FA is still active
+    from uuid import UUID as _UUID
+    try:
+        user_id = _UUID(user_id_str)
+    except ValueError:
+        raise credentials_exception
+
+    query = select(User).where(User.id == user_id)
+    result = await db.execute(query)
+    user = result.scalar_one_or_none()
+
+    if not user or not user.is_totp_enabled or not user.totp_secret:
+        raise credentials_exception
+
+    # 4. Verify the submitted TOTP code
+    is_valid, matched_step = verify_totp_code(
+        secret_b32=user.totp_secret,
+        submitted_code=payload.code,
+        last_consumed_step=user.last_totp_step,
+    )
+
+    if not is_valid or matched_step is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired 2FA verification code.",
+        )
+
+    # 5. Update replay-protection counter
+    user.last_totp_step = matched_step
+    await db.commit()
+    await db.refresh(user)
+
+    # 6. Issue the full-session JWT access token
+    now = datetime.now(timezone.utc)
+    token_expires_in = 3600  # 1 hour
+    token_payload = {
+        "sub": str(user.id),
+        "email": user.email,
+        "exp": now + timedelta(seconds=token_expires_in),
+        "iat": now,
+    }
+    access_token = jwt.encode(token_payload, JWT_SECRET_KEY, algorithm=JWT_ALGORITHM)
+
+    return TokenResponse(
+        access_token=access_token,
+        token_type="bearer",
+        expires_in=token_expires_in,
+        encrypted_svk=base64.b64encode(user.encrypted_svk).decode("utf-8"),
+        svk_nonce=base64.b64encode(user.svk_nonce).decode("utf-8"),
+        svk_auth_tag=base64.b64encode(user.svk_auth_tag).decode("utf-8"),
     )

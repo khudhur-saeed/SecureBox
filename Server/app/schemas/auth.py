@@ -1,5 +1,5 @@
 from pydantic import BaseModel, EmailStr, Field
-from typing import Optional
+from typing import Optional, Union
 
 
 class UserRegisterRequest(BaseModel):
@@ -96,3 +96,32 @@ class CompleteRecoverRequest(BaseModel):
 
 class CompleteRecoverResponse(BaseModel):
     message: str
+
+class TwoFactorSetupResponse(BaseModel):
+    """Response returned when initiating 2FA setup."""
+    secret: str = Field(..., description="Base32-encoded 160-bit shared secret")
+    otpauth_uri: str = Field(..., description="Standard Key URI for authenticator apps")
+
+
+class TwoFactorVerifyRequest(BaseModel):
+    """Payload for enabling or disabling 2FA with a 6-digit code."""
+    code: str = Field(..., min_length=6, max_length=6, description="6-digit TOTP code")
+
+
+class TwoFactorStatusResponse(BaseModel):
+    """Response confirming 2FA status."""
+    message: str
+    is_totp_enabled: bool
+
+class TwoFactorRequiredResponse(BaseModel):
+    """Payload returned when password authentication succeeds but 2FA is enforced."""
+    requires_2fa: bool = True
+    temp_token: str = Field(..., description="Short-lived token authorizing the TOTP step")
+
+class TwoFactorLoginRequest(BaseModel):
+    """Payload for completing the 2FA login step."""
+    temp_token: str = Field(..., description="Temporary token received from verify-challenge")
+    code: str = Field(..., min_length=6, max_length=6, description="6-digit TOTP code")
+
+# Composite response model for /verify-challenge
+LoginResponse = Union[TokenResponse, TwoFactorRequiredResponse]
