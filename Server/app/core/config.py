@@ -10,6 +10,7 @@ class Settings(BaseSettings):
     DATABASE_URL: str
     JWT_SECRET_KEY: str
     JWT_ALGORITHM: str = "HS256"
+    DUMMY_SALT_SECRET: str
 
     model_config = SettingsConfigDict(
         env_file=str(ENV_PATH),

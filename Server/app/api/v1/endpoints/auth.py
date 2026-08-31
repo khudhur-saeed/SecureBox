@@ -186,20 +186,12 @@ async def preflight_challenge(
     
     # Line 3: Handle non-existent user (Anti-Enumeration Defense)
     if not user:
-        # Perform a dummy HMAC computation to match real-user timing
-        dummy_key = os.urandom(32)
-        hmac.new(
-            key=dummy_key,
-            msg=raw_challenge,
-            digestmod=hashlib.sha256,
-        ).digest()
-        # Return deterministic dummy parameters so timing/structure match real users
-        dummy_salt = base64.b64encode(b"dummy_salt_bytes_16!").decode('utf-8')
+        dummy_salt = _derive_dummy_salt(payload.email)
         return PreflightResponse(
             kdf_salt=dummy_salt,
             kdf_memory=65536,
             kdf_iterations=3,
-            kdf_parallelism=1,
+            kdf_parallelism=4,
             auth_challenge=encoded_challenge
         )
 
@@ -427,8 +419,9 @@ async def pre_recover(
         or not user.recovery_svk_nonce 
         or not user.recovery_svk_auth_tag
     ):
+        dummy_salt = _derive_dummy_salt(email=payload.email)
         return PreRecoverResponse(
-            kdf_salt=base64.b64encode(b"dummy_salt_bytes_16!").decode("utf-8"),
+            kdf_salt=dummy_salt,
             kdf_memory=65536,
             kdf_iterations=3,
             kdf_parallelism=4,
@@ -725,3 +718,15 @@ async def verify_2fa_login(
         svk_nonce=base64.b64encode(user.svk_nonce).decode("utf-8"),
         svk_auth_tag=base64.b64encode(user.svk_auth_tag).decode("utf-8"),
     )
+
+def _derive_dummy_salt(email: str) -> str:
+    """
+    Derives a deterministic 16-byte dummy salt using the dedicated server HMAC secret.
+    """
+    secret = settings.DUMMY_SALT_SECRET.encode("utf-8")
+    salt_raw = hmac.new(
+        key=secret,
+        msg=email.strip().lower().encode("utf-8"),
+        digestmod=hashlib.sha256,
+    ).digest()[:16]
+    return base64.b64encode(salt_raw).decode("utf-8")
