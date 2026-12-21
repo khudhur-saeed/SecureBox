@@ -28,6 +28,13 @@ from Client.crypto import (
     compute_svk_commitment,
 )
 from Client.generator import generate_passphrase, generate_password, calculate_entropy
+from Client.portability import (
+    export_to_csv,
+    export_to_json,
+    is_encrypted_export,
+    item_fingerprint,
+    load_import_items,
+)
 
 
 app = typer.Typer(
@@ -463,6 +470,14 @@ def _interactive_vault_session(api: ApiClient, svk: bytes, user_email: str) -> N
                 _handle_2fa_setup(api=api)
             elif cmd_lower == "2fa disable":
                 _handle_2fa_disable(api=api)
+            elif cmd_lower == "export" or cmd_lower.startswith("export "):
+                parts = command.split(maxsplit=1)
+                filepath = parts[1].strip() if len(parts) > 1 else None
+                _handle_export_vault(api=api, svk=svk, filepath=filepath)
+            elif cmd_lower == "import" or cmd_lower.startswith("import "):
+                parts = command.split(maxsplit=1)
+                filepath = parts[1].strip() if len(parts) > 1 else None
+                _handle_import_vault(api=api, svk=svk, filepath=filepath)
             else:
                 console.print(
                     f"[bold red]Unknown command:[/bold red] '{command}'. Type [bold cyan]help[/bold cyan] for available commands."
@@ -1026,6 +1041,224 @@ def _handle_2fa_disable(api: ApiClient) -> None:
         console.print(f"[bold red]An unexpected error occurred: {e}[/bold red]\n")
 
 
+def _decrypt_all_vault_items(api: ApiClient, svk: bytes) -> tuple[list[dict], int]:
+    """Fetches all vault items and decrypts them in RAM. Returns (items, failed_count)."""
+    raw_items = api.list_vault_items()
+    decrypted_items: list[dict] = []
+    failed_count = 0
+
+    for item in raw_items:
+        try:
+            plaintext_str = decrypt_vault_item(
+                svk=svk,
+                item_id=str(item["id"]),
+                nonce_b64=item["nonce"],
+                ciphertext_b64=item["ciphertext"],
+                auth_tag_b64=item["auth_tag"],
+            )
+            secret_data = json.loads(plaintext_str)
+            decrypted_items.append(
+                {
+                    "title": secret_data.get("title", ""),
+                    "username": secret_data.get("username", ""),
+                    "password": secret_data.get("password", ""),
+                    "notes": secret_data.get("notes", ""),
+                }
+            )
+        except Exception:
+            failed_count += 1
+
+    return decrypted_items, failed_count
+
+
+def _handle_export_vault(
+    api: ApiClient, svk: bytes, filepath: Optional[str] = None
+) -> None:
+    """Exports decrypted vault items to an encrypted JSON, plaintext JSON, or CSV file."""
+    try:
+        with console.status("[bold green]Fetching & decrypting vault items...[/bold green]"):
+            items, failed_count = _decrypt_all_vault_items(api=api, svk=svk)
+
+        if failed_count:
+            console.print(
+                f"[bold yellow]⚠️  Warning: {failed_count} item(s) failed integrity check and will be omitted.[/bold yellow]"
+            )
+
+        if not items:
+            console.print("[dim]Your vault is empty. Nothing to export.[/dim]\n")
+            return
+
+        if filepath:
+            filepath = filepath.strip("\"'")
+            lower_path = filepath.lower()
+            if lower_path.endswith(".csv"):
+                export_format = "csv"
+            elif lower_path.endswith(".json"):
+                export_format = "json"
+            else:
+                export_format = Prompt.ask(
+                    "Export format", choices=["json", "csv"], default="json"
+                )
+        else:
+            export_format = Prompt.ask(
+                "Export format", choices=["json", "csv"], default="json"
+            )
+
+        encrypted = False
+        passphrase: Optional[str] = None
+
+        if export_format == "json":
+            mode = Prompt.ask(
+                "Export protection",
+                choices=["encrypted", "plaintext"],
+                default="encrypted",
+            )
+            encrypted = mode == "encrypted"
+
+        if encrypted:
+            passphrase = typer.prompt(
+                "Enter export backup passphrase",
+                hide_input=True,
+                confirmation_prompt=True,
+            )
+            if not passphrase:
+                console.print("[bold red]Error: Export passphrase cannot be empty.[/bold red]\n")
+                return
+        else:
+            console.print(
+                "[bold yellow]⚠️  Warning: Plaintext export writes all passwords unencrypted to disk.[/bold yellow]"
+            )
+            if not typer.confirm("Continue with plaintext export?", default=False):
+                console.print("[dim]Export cancelled.[/dim]\n")
+                return
+
+        if not filepath:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            default_name = f"securebox_export_{timestamp}.{export_format}"
+            filepath = Prompt.ask("Output file path", default=default_name).strip().strip("\"'")
+
+        with console.status("[bold green]Writing export file...[/bold green]"):
+            if export_format == "csv":
+                written_path = export_to_csv(items=items, filepath=filepath)
+            else:
+                written_path = export_to_json(
+                    items=items,
+                    filepath=filepath,
+                    encrypted=encrypted,
+                    passphrase=passphrase,
+                )
+
+        kind = "encrypted JSON" if encrypted else f"plaintext {export_format.upper()}"
+        console.print(
+            f"[bold green]✓ Exported {len(items)} item(s) to {kind}: [white]{written_path}[/white][/bold green]\n"
+        )
+
+    except httpx.HTTPStatusError as e:
+        console.print(
+            f"[bold red]Failed to fetch vault items ({e.response.status_code}): {e.response.text}[/bold red]\n"
+        )
+    except Exception as e:
+        console.print(f"[bold red]Export failed: {e}[/bold red]\n")
+
+
+def _handle_import_vault(
+    api: ApiClient, svk: bytes, filepath: Optional[str] = None
+) -> None:
+    """Imports vault items from a JSON (encrypted or plaintext) or CSV file."""
+    try:
+        if not filepath:
+            filepath = Prompt.ask("Enter path to import file (.json or .csv)").strip()
+        filepath = filepath.strip("\"'")
+
+        if not filepath:
+            console.print("[yellow]Import cancelled (no file specified).[/yellow]\n")
+            return
+
+        passphrase: Optional[str] = None
+        if is_encrypted_export(filepath):
+            passphrase = typer.prompt("Enter export backup passphrase", hide_input=True)
+
+        with console.status("[bold green]Reading and validating import file...[/bold green]"):
+            parsed_items, warnings = load_import_items(
+                filepath=filepath, passphrase=passphrase
+            )
+
+        for warning in warnings:
+            console.print(f"[yellow]⚠️  {warning}[/yellow]")
+
+        if not parsed_items:
+            console.print("[yellow]No valid items found to import.[/yellow]\n")
+            return
+
+        with console.status("[bold green]Checking existing vault for duplicates...[/bold green]"):
+            existing_items, _ = _decrypt_all_vault_items(api=api, svk=svk)
+
+        existing_fps = {item_fingerprint(it) for it in existing_items}
+        to_import: list[dict] = []
+        skipped_dups = 0
+
+        for item in parsed_items:
+            fp = item_fingerprint(item)
+            if fp in existing_fps:
+                skipped_dups += 1
+            else:
+                existing_fps.add(fp)
+                to_import.append(item)
+
+        console.print(
+            f"\n[bold cyan]Import Preview:[/bold cyan] {len(to_import)} new item(s) to import, "
+            f"{skipped_dups} duplicate(s) skipped."
+        )
+
+        if not to_import:
+            console.print("[dim]All items already exist in your vault.[/dim]\n")
+            return
+
+        if not typer.confirm(f"Encrypt and upload {len(to_import)} item(s) to your vault?", default=True):
+            console.print("[dim]Import cancelled.[/dim]\n")
+            return
+
+        imported_count = 0
+        failed_count = 0
+
+        with console.status("[bold green]Encrypting and uploading items...[/bold green]"):
+            for item in to_import:
+                try:
+                    item_id = str(uuid.uuid4())
+                    encrypted_data = encrypt_vault_item(
+                        svk=svk,
+                        item_id=item_id,
+                        plaintext=json.dumps(item, ensure_ascii=False),
+                    )
+                    api.create_vault_item(
+                        item_id=item_id,
+                        nonce_b64=encrypted_data["nonce"],
+                        ciphertext_b64=encrypted_data["ciphertext"],
+                        auth_tag_b64=encrypted_data["auth_tag"],
+                    )
+                    imported_count += 1
+                except Exception:
+                    failed_count += 1
+
+        console.print(
+            f"[bold green]✓ Import complete:[/bold green] {imported_count} imported, "
+            f"{skipped_dups} duplicate(s) skipped, {failed_count} failed.\n"
+        )
+
+    except FileNotFoundError as e:
+        console.print(f"[bold red]{e}[/bold red]\n")
+    except ValueError as e:
+        console.print(f"[bold red]Import error: {e}[/bold red]\n")
+    except httpx.HTTPStatusError as e:
+        console.print(
+            f"[bold red]Server error during import ({e.response.status_code}): {e.response.text}[/bold red]\n"
+        )
+    except Exception as e:
+        console.print(
+            f"[bold red]Import failed (wrong passphrase or corrupted file?): {e}[/bold red]\n"
+        )
+
+
 def _print_help_table() -> None:
     """Displays available interactive commands."""
     table = Table(title="Available Interactive Commands", show_header=True)
@@ -1040,6 +1273,8 @@ def _print_help_table() -> None:
     table.add_row("rotate (or passwd)", "Rotate master password instantly via O(1) key re-wrapping")
     table.add_row("2fa setup", "Set up TOTP two-factor authentication")
     table.add_row("2fa disable", "Disable two-factor authentication")
+    table.add_row("export [path]", "Export vault to encrypted JSON, plaintext JSON, or CSV")
+    table.add_row("import [path]", "Import vault items from JSON or CSV backup")
     table.add_row("help", "Show this list of commands")
     table.add_row("exit / quit", "Purge keys from RAM and exit the application")
     console.print(table)

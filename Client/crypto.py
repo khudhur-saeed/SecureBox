@@ -1,5 +1,5 @@
-import os, base64
-from typing import Tuple
+import os, base64, json
+from typing import Any, Dict, List, Tuple
 from argon2.low_level import hash_secret_raw, Type 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import hmac
@@ -249,3 +249,87 @@ def compute_svk_commitment(svk: bytes) -> str:
         digestmod=hashlib.sha256,
     ).digest()
     return base64.b64encode(commitment_bytes).decode("utf-8")
+
+
+EXPORT_FORMAT_ID = "securebox-export"
+EXPORT_FORMAT_VERSION = 1
+EXPORT_ASSOCIATED_DATA = "securebox-export-v1"
+
+
+def encrypt_export_data(
+    items: List[Dict[str, Any]],
+    passphrase: str,
+    time_cost: int = DEFAULT_TIME_COST,
+    memory_cost: int = DEFAULT_MEMORY_COST,
+    parallelism: int = DEFAULT_PARALLELISM,
+) -> Dict[str, Any]:
+    """
+    Encrypts a list of plaintext vault items for portable backup using
+    Argon2id key derivation and AES-256-GCM.
+    """
+    salt = os.urandom(16)
+    export_key, _ = derive_master_keys(
+        master_password=passphrase,
+        salt=salt,
+        time_cost=time_cost,
+        memory_cost=memory_cost,
+        parallelism=parallelism,
+    )
+    plaintext_json = json.dumps({"items": items}, ensure_ascii=False)
+    encrypted_blob = encrypt_vault_item(
+        svk=export_key,
+        item_id=EXPORT_ASSOCIATED_DATA,
+        plaintext=plaintext_json,
+    )
+    return {
+        "format": EXPORT_FORMAT_ID,
+        "version": EXPORT_FORMAT_VERSION,
+        "encrypted": True,
+        "kdf": {
+            "algorithm": "argon2id",
+            "salt": base64.b64encode(salt).decode("utf-8"),
+            "time_cost": time_cost,
+            "memory_cost": memory_cost,
+            "parallelism": parallelism,
+        },
+        "crypto": {
+            "cipher": "aes-256-gcm",
+            "nonce": encrypted_blob["nonce"],
+            "ciphertext": encrypted_blob["ciphertext"],
+            "auth_tag": encrypted_blob["auth_tag"],
+        },
+    }
+
+
+def decrypt_export_data(payload: Dict[str, Any], passphrase: str) -> List[Dict[str, Any]]:
+    """
+    Decrypts an encrypted SecureBox export payload using the user-supplied passphrase.
+    Raises ValueError on malformed payloads or InvalidTag on wrong passphrase/tampering.
+    """
+    if payload.get("format") != EXPORT_FORMAT_ID or not payload.get("encrypted"):
+        raise ValueError("Unsupported or unencrypted SecureBox export payload.")
+
+    kdf = payload.get("kdf", {})
+    crypto = payload.get("crypto", {})
+    salt = base64.b64decode(kdf["salt"])
+
+    export_key, _ = derive_master_keys(
+        master_password=passphrase,
+        salt=salt,
+        time_cost=int(kdf.get("time_cost", DEFAULT_TIME_COST)),
+        memory_cost=int(kdf.get("memory_cost", DEFAULT_MEMORY_COST)),
+        parallelism=int(kdf.get("parallelism", DEFAULT_PARALLELISM)),
+    )
+
+    plaintext_json = decrypt_vault_item(
+        svk=export_key,
+        item_id=EXPORT_ASSOCIATED_DATA,
+        nonce_b64=crypto["nonce"],
+        ciphertext_b64=crypto["ciphertext"],
+        auth_tag_b64=crypto["auth_tag"],
+    )
+    parsed = json.loads(plaintext_json)
+    items = parsed.get("items")
+    if not isinstance(items, list):
+        raise ValueError("Decrypted export payload is missing 'items' list.")
+    return items
