@@ -6,9 +6,11 @@ import hmac
 import hashlib
 import time
 import uuid
+from pathlib import Path
 from typing import Dict, Optional
-from datetime import datetime
+from datetime import datetime, timezone
 import httpx
+from rich import box
 from rich.console import Console
 from rich.panel import Panel
 from rich.prompt import Prompt
@@ -19,15 +21,19 @@ from Client.api_client import ApiClient
 from Client.clipboard import copy_to_clipboard
 from Client.config import load_saved_email, save_email
 from Client.crypto import (
+    decrypt_shared_item,
     decrypt_vault_item,
     derive_master_keys, 
+    encrypt_shared_item,
     encrypt_vault_item, 
     decrypt_svk, 
     encrypt_svk,
     generate_recovery_code, 
+    generate_x25519_keypair,
     wrap_recovery_svk, 
     derive_recovery_key,
     unwrap_recovery_svk,
+    unwrap_x25519_private_key,
     compute_svk_commitment,
 )
 from Client.generator import generate_passphrase, generate_password, calculate_entropy
@@ -195,7 +201,8 @@ def login(
     """Authenticates the user and opens an interactive, zero-knowledge vault session."""
     console.print(
         Panel.fit(
-            "[bold cyan]SecureBox Vault Login[/bold cyan]",
+            "[bold cyan]🔐 SecureBox[/bold cyan] [dim]· Zero-Knowledge Vault[/dim]\n"
+            "[dim]Argon2id KDF · AES-256-GCM · Client-Side Encryption[/dim]",
             border_style="cyan",
         )
     )
@@ -434,9 +441,17 @@ SHELL_COMMANDS = [
     "show",
     "copy",
     "add",
+    "add-file",
+    "save-file",
     "update",
     "search",
     "delete",
+    "trash",
+    "restore",
+    "purge",
+    "share",
+    "shared",
+    "unshare",
     "generate",
     "health",
     "export",
@@ -445,6 +460,7 @@ SHELL_COMMANDS = [
     "2fa setup",
     "2fa disable",
     "help",
+    "clear",
     "exit",
 ]
 
@@ -480,9 +496,9 @@ def _prompt_vault_command(session, user_email: str) -> str:
         from prompt_toolkit.formatted_text import HTML
 
         return session.prompt(
-            HTML(f"<b><ansicyan>securebox</ansicyan></b> (<ansigreen>{user_email}</ansigreen>): ")
+            HTML(f"🔐 <b><ansicyan>securebox</ansicyan></b> [<ansigreen>{user_email}</ansigreen>] ❯ ")
         ).strip()
-    return Prompt.ask(f"[bold cyan]securebox[/bold cyan] ([green]{user_email}[/green])").strip()
+    return Prompt.ask(f"🔐 [bold cyan]securebox[/bold cyan] \\[[green]{user_email}[/green]] ❯").strip()
 
 
 def _resolve_item_id(target: Optional[str], index_map: Dict[str, str]) -> Optional[str]:
@@ -510,8 +526,14 @@ def _interactive_vault_session(
     last_activity = time.monotonic()
 
     console.print(
-        f"[dim]Type [bold cyan]help[/bold cyan] for commands, use [bold cyan]↑/↓[/bold cyan] or [bold cyan]Tab[/bold cyan] to browse commands, "
-        f"or [bold cyan]exit[/bold cyan] to lock vault (auto-locks after {idle_timeout_seconds // 60}m idle).[/dim]\n"
+        Panel.fit(
+            "[bold cyan]Vault Unlocked[/bold cyan] [dim]· SVK loaded in RAM · Auto-lock: "
+            f"{idle_timeout_seconds // 60}m[/dim]\n"
+            "[dim]Quick commands:[/dim] [bold cyan]list[/bold cyan] · [bold cyan]add[/bold cyan] · "
+            "[bold cyan]show <#>[/bold cyan] · [bold cyan]copy <#>[/bold cyan] · "
+            "[bold cyan]help[/bold cyan] · [bold cyan]exit[/bold cyan]",
+            border_style="green",
+        )
     )
 
     while True:
@@ -540,6 +562,9 @@ def _interactive_vault_session(
             elif cmd_lower == "help":
                 _print_help_table()
 
+            elif cmd_lower in ("clear", "cls"):
+                console.clear()
+
             elif cmd_lower == "list" or cmd_lower.startswith("list "):
                 reveal = "--reveal" in cmd_lower.split() or "-r" in cmd_lower.split()
                 _handle_list_vault(api=api, svk=svk, reveal=reveal, index_map=index_map)
@@ -557,6 +582,17 @@ def _interactive_vault_session(
             elif cmd_lower == "add":
                 _handle_add_vault_item(api=api, svk=svk)
 
+            elif cmd_lower == "add-file" or cmd_lower.startswith("add-file "):
+                parts = command.split(maxsplit=1)
+                filepath = parts[1].strip() if len(parts) > 1 else None
+                _handle_add_file_item(api=api, svk=svk, filepath=filepath)
+
+            elif cmd_lower == "save-file" or cmd_lower.startswith("save-file "):
+                parts = command.split(maxsplit=2)
+                target = _resolve_item_id(parts[1] if len(parts) > 1 else None, index_map)
+                dest = parts[2].strip() if len(parts) > 2 else None
+                _handle_save_file_item(api=api, svk=svk, item_id=target, dest_path=dest)
+
             elif cmd_lower.startswith("update"):
                 parts = command.split(maxsplit=1)
                 item_id = _resolve_item_id(parts[1] if len(parts) > 1 else None, index_map)
@@ -572,6 +608,43 @@ def _interactive_vault_session(
                     resolved = _resolve_item_id(parts[1], index_map)
                     if resolved:
                         _handle_delete_vault_item(api=api, item_id=resolved)
+
+            elif cmd_lower == "trash":
+                _handle_list_trash(api=api, svk=svk, index_map=index_map)
+
+            elif cmd_lower.startswith("restore"):
+                parts = command.split(maxsplit=1)
+                if len(parts) < 2:
+                    console.print("[bold red]Usage: restore <# or item_uuid>[/bold red]")
+                else:
+                    resolved = _resolve_item_id(parts[1], index_map)
+                    if resolved:
+                        _handle_restore_vault_item(api=api, item_id=resolved)
+
+            elif cmd_lower.startswith("purge"):
+                parts = command.split(maxsplit=1)
+                if len(parts) < 2:
+                    console.print("[bold red]Usage: purge <# or item_uuid>[/bold red]")
+                else:
+                    resolved = _resolve_item_id(parts[1], index_map)
+                    if resolved:
+                        _handle_purge_vault_item(api=api, item_id=resolved)
+
+            elif cmd_lower == "share" or cmd_lower.startswith("share "):
+                parts = command.split()
+                target = _resolve_item_id(parts[1] if len(parts) > 1 else None, index_map)
+                recipient = parts[2].strip().lower() if len(parts) > 2 else None
+                _handle_share_vault_item(api=api, svk=svk, item_id=target, recipient_email=recipient)
+
+            elif cmd_lower == "shared":
+                _handle_list_shared_items(api=api, svk=svk)
+
+            elif cmd_lower.startswith("unshare"):
+                parts = command.split(maxsplit=1)
+                if len(parts) < 2:
+                    console.print("[bold red]Usage: unshare <share_uuid>[/bold red]")
+                else:
+                    _handle_unshare_item(api=api, share_id=parts[1].strip())
 
             elif cmd_lower.startswith("search"):
                 raw_arg = command.split(maxsplit=1)[1].strip() if len(command.split(maxsplit=1)) > 1 else ""
@@ -644,8 +717,10 @@ def _handle_list_vault(
 
         table = Table(
             title="🔒 Your Decrypted Vault",
-            show_lines=True,
-            header_style="bold magenta",
+            box=box.ROUNDED,
+            show_lines=False,
+            header_style="bold cyan",
+            border_style="bright_blue",
         )
         table.add_column("#", style="bold white", justify="right", no_wrap=True)
         table.add_column("Item ID", style="dim", no_wrap=True)
@@ -672,9 +747,18 @@ def _handle_list_vault(
                 )
                 secret_data = json.loads(plaintext_str)
 
-                title = secret_data.get("title", "<No Title>")
-                username = secret_data.get("username", "<N/A>")
-                secret_pwd = _mask_password(secret_data.get("password", ""), reveal=reveal)
+                icon = "📄 " if secret_data.get("item_type") == "file" else "🔑 "
+                title = f"{icon}{secret_data.get('title', '<No Title>')}"
+                username = (
+                    secret_data.get("filename", "<File>")
+                    if secret_data.get("item_type") == "file"
+                    else secret_data.get("username", "<N/A>")
+                )
+                secret_pwd = (
+                    f"{secret_data.get('size_bytes', 0)} B"
+                    if secret_data.get("item_type") == "file"
+                    else _mask_password(secret_data.get("password", ""), reveal=reveal)
+                )
                 notes = secret_data.get("notes", "")
 
                 table.add_row(str(idx), item_id, title, username, secret_pwd, notes)
@@ -801,11 +885,24 @@ def _handle_update_vault_item(api: ApiClient, svk: bytes, item_id: Optional[str]
             console.print("[bold red]Error: Title and password cannot be empty.[/bold red]\n")
             return
 
+        old_password = current_data.get("password", "")
+        history = list(current_data.get("password_history", []))
+        if new_password != old_password and old_password:
+            history.append(
+                {
+                    "password": old_password,
+                    "changed_at": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+            history = history[-5:]
+
         updated_dict = {
+            **current_data,
             "title": new_title,
             "username": new_username,
             "password": new_password,
             "notes": new_notes,
+            "password_history": history,
         }
         updated_plaintext_str = json.dumps(updated_dict)
 
@@ -833,20 +930,91 @@ def _handle_update_vault_item(api: ApiClient, svk: bytes, item_id: Optional[str]
 
 
 def _handle_delete_vault_item(api: ApiClient, item_id: str) -> None:
-    """Requests backend deletion of a vault record by UUID."""
-    confirm = typer.confirm(f"Are you sure you want to permanently delete item {item_id}?")
+    """Moves a vault record to the Trash (soft delete)."""
+    confirm = typer.confirm(f"Move item {item_id} to Trash?")
     if not confirm:
         console.print("[dim]Deletion cancelled.[/dim]")
         return
 
     try:
-        with console.status("[bold red]Deleting item...[/bold red]"):
-            api.delete_vault_item(item_id=item_id)
-        console.print(f"[bold green]✓ Item {item_id} deleted successfully.[/bold green]\n")
+        with console.status("[bold yellow]Moving item to Trash...[/bold yellow]"):
+            api.delete_vault_item(item_id=item_id, permanent=False)
+        console.print(
+            f"[bold green]✓ Item {item_id} moved to Trash.[/bold green] "
+            "[dim](Use [bold cyan]trash[/bold cyan] to view, [bold cyan]restore[/bold cyan], or [bold cyan]purge[/bold cyan].)[/dim]\n"
+        )
     except httpx.HTTPStatusError as e:
         console.print(
             f"[bold red]Failed to delete item ({e.response.status_code}): {e.response.text}[/bold red]"
         )
+
+
+def _handle_list_trash(
+    api: ApiClient, svk: bytes, index_map: Optional[Dict[str, str]] = None
+) -> None:
+    """Lists soft-deleted vault items in the Trash."""
+    try:
+        with console.status("[bold green]Fetching Trash items...[/bold green]"):
+            raw_items = api.list_vault_items(only_deleted=True)
+
+        if not raw_items:
+            console.print("[dim]Your Trash is empty.[/dim]\n")
+            return
+
+        if index_map is not None:
+            index_map.clear()
+
+        table = Table(title="🗑️ Vault Trash", show_lines=True, header_style="bold yellow")
+        table.add_column("#", style="bold white", justify="right", no_wrap=True)
+        table.add_column("Item ID", style="dim", no_wrap=True)
+        table.add_column("Title / Service", style="bold cyan")
+        table.add_column("Deleted At", style="dim")
+
+        for idx, item in enumerate(raw_items, start=1):
+            item_id = str(item["id"])
+            if index_map is not None:
+                index_map[str(idx)] = item_id
+            deleted_at = str(item.get("deleted_at") or "-")
+            try:
+                pt = decrypt_vault_item(
+                    svk=svk,
+                    item_id=item_id,
+                    nonce_b64=item["nonce"],
+                    ciphertext_b64=item["ciphertext"],
+                    auth_tag_b64=item["auth_tag"],
+                )
+                title = json.loads(pt).get("title", "<No Title>")
+            except Exception:
+                title = "[red]DECRYPTION FAILED[/red]"
+            table.add_row(str(idx), item_id, title, deleted_at)
+
+        console.print(table)
+        console.print("[dim]Use [bold cyan]restore <#>[/bold cyan] or [bold cyan]purge <#>[/bold cyan].[/dim]\n")
+    except httpx.HTTPStatusError as e:
+        console.print(f"[bold red]Failed to fetch trash ({e.response.status_code}): {e.response.text}[/bold red]\n")
+
+
+def _handle_restore_vault_item(api: ApiClient, item_id: str) -> None:
+    """Restores a soft-deleted item from Trash back to the active vault."""
+    try:
+        with console.status("[bold green]Restoring item from Trash...[/bold green]"):
+            api.restore_vault_item(item_id=item_id)
+        console.print(f"[bold green]✓ Item {item_id} restored to your vault.[/bold green]\n")
+    except httpx.HTTPStatusError as e:
+        console.print(f"[bold red]Failed to restore item ({e.response.status_code}): {e.response.text}[/bold red]\n")
+
+
+def _handle_purge_vault_item(api: ApiClient, item_id: str) -> None:
+    """Permanently deletes an item from the server."""
+    if not typer.confirm(f"PERMANENTLY delete item {item_id}? This cannot be undone."):
+        console.print("[dim]Purge cancelled.[/dim]\n")
+        return
+    try:
+        with console.status("[bold red]Permanently purging item...[/bold red]"):
+            api.delete_vault_item(item_id=item_id, permanent=True)
+        console.print(f"[bold green]✓ Item {item_id} permanently purged.[/bold green]\n")
+    except httpx.HTTPStatusError as e:
+        console.print(f"[bold red]Failed to purge item ({e.response.status_code}): {e.response.text}[/bold red]\n")
 def _handle_search_vault(
     api: ApiClient,
     svk: bytes,
@@ -890,9 +1058,18 @@ def _handle_search_vault(
                 )
                 secret_data = json.loads(plaintext_str)
 
-                title = secret_data.get("title", "<No Title>")
-                username = secret_data.get("username", "<N/A>")
-                secret_pwd = _mask_password(secret_data.get("password", ""), reveal=reveal)
+                icon = "📄 " if secret_data.get("item_type") == "file" else "🔑 "
+                title = f"{icon}{secret_data.get('title', '<No Title>')}"
+                username = (
+                    secret_data.get("filename", "<File>")
+                    if secret_data.get("item_type") == "file"
+                    else secret_data.get("username", "<N/A>")
+                )
+                secret_pwd = (
+                    f"{secret_data.get('size_bytes', 0)} B"
+                    if secret_data.get("item_type") == "file"
+                    else _mask_password(secret_data.get("password", ""), reveal=reveal)
+                )
                 notes = secret_data.get("notes", "")
 
                 searchable_text = f"{title} {username} {notes}".lower()
@@ -972,23 +1149,46 @@ def _fetch_decrypted_item_by_id(
 def _handle_show_vault_item(
     api: ApiClient, svk: bytes, item_id: Optional[str] = None
 ) -> None:
-    """Displays full decrypted details (including password and entropy) for one vault item."""
+    """Displays full decrypted details (including password, history, or file metadata)."""
     try:
         resolved = _fetch_decrypted_item_by_id(api=api, svk=svk, item_id=item_id)
         if not resolved:
             return
         uid, data = resolved
-        pwd = data.get("password", "")
-        entropy_val, rating = calculate_entropy(pwd)
         notes = data.get("notes", "") or "-"
 
+        if data.get("item_type") == "file":
+            body = (
+                f"[bold cyan]Title:[/bold cyan] {data.get('title', '<No Title>')}\n"
+                f"[bold green]Type:[/bold green] Encrypted File\n"
+                f"[bold yellow]Filename:[/bold yellow] {data.get('filename', 'unknown')}\n"
+                f"[bold white]Size:[/bold white] {data.get('size_bytes', 0)} bytes\n"
+                f"[dim]Notes:[/dim] {notes}\n"
+                f"[dim]UUID:[/dim] {uid}\n"
+                f"[dim]Use [bold cyan]save-file {uid}[/bold cyan] to decrypt and save to disk.[/dim]"
+            )
+        else:
+            pwd = data.get("password", "")
+            entropy_val, rating = calculate_entropy(pwd)
+            history = data.get("password_history", [])
+            history_lines = ""
+            if history:
+                history_lines = "\n[bold magenta]Password History:[/bold magenta]\n" + "\n".join(
+                    f"  • {h.get('password', '')} [dim](changed {h.get('changed_at', '?')[:19]})[/dim]"
+                    for h in reversed(history)
+                )
+            body = (
+                f"[bold cyan]Title:[/bold cyan] {data.get('title', '<No Title>')}\n"
+                f"[bold green]Username:[/bold green] {data.get('username', '<N/A>')}\n"
+                f"[bold yellow]Password:[/bold yellow] {pwd}\n"
+                f"[bold white]Strength:[/bold white] {entropy_val} bits ({rating})\n"
+                f"[dim]Notes:[/dim] {notes}\n"
+                f"[dim]UUID:[/dim] {uid}"
+                f"{history_lines}"
+            )
+
         panel = Panel(
-            f"[bold cyan]Title:[/bold cyan] {data.get('title', '<No Title>')}\n"
-            f"[bold green]Username:[/bold green] {data.get('username', '<N/A>')}\n"
-            f"[bold yellow]Password:[/bold yellow] {pwd}\n"
-            f"[bold white]Strength:[/bold white] {entropy_val} bits ({rating})\n"
-            f"[dim]Notes:[/dim] {notes}\n"
-            f"[dim]UUID:[/dim] {uid}",
+            body,
             title="[bold cyan]🔑 Vault Item Details[/bold cyan]",
             border_style="cyan",
             expand=False,
@@ -1001,6 +1201,235 @@ def _handle_show_vault_item(
         )
     except Exception as e:
         console.print(f"[bold red]Failed to display item: {e}[/bold red]\n")
+
+
+MAX_SECURE_FILE_BYTES = 512 * 1024  # 512 KiB
+
+
+def _handle_add_file_item(
+    api: ApiClient, svk: bytes, filepath: Optional[str] = None
+) -> None:
+    """Encrypts a small sensitive file (e.g., SSH key, .env) with SVK and stores it in the vault."""
+    try:
+        if not filepath:
+            filepath = Prompt.ask("Enter path to file to encrypt and store").strip()
+        target = Path(filepath.strip("\"'")).expanduser()
+        if not target.is_file():
+            console.print(f"[bold red]File not found: {target}[/bold red]\n")
+            return
+
+        raw_bytes = target.read_bytes()
+        if len(raw_bytes) > MAX_SECURE_FILE_BYTES:
+            console.print(
+                f"[bold red]File too large ({len(raw_bytes)} bytes). Maximum is {MAX_SECURE_FILE_BYTES} bytes.[/bold red]\n"
+            )
+            return
+
+        title = Prompt.ask("Enter title for this file", default=target.name).strip()
+        notes = Prompt.ask("Enter notes (optional)", default="").strip()
+        payload = {
+            "item_type": "file",
+            "title": title,
+            "filename": target.name,
+            "content_b64": base64.b64encode(raw_bytes).decode("utf-8"),
+            "size_bytes": len(raw_bytes),
+            "notes": notes,
+        }
+        item_id = str(uuid.uuid4())
+        enc = encrypt_vault_item(svk=svk, item_id=item_id, plaintext=json.dumps(payload))
+
+        with console.status("[bold green]Encrypting & uploading secure file...[/bold green]"):
+            api.create_vault_item(
+                item_id=item_id,
+                nonce_b64=enc["nonce"],
+                ciphertext_b64=enc["ciphertext"],
+                auth_tag_b64=enc["auth_tag"],
+            )
+        console.print(
+            f"[bold green]✓ Secure file '{title}' ({len(raw_bytes)} bytes) encrypted and stored! (ID: {item_id})[/bold green]\n"
+        )
+    except httpx.HTTPStatusError as e:
+        console.print(f"[bold red]Failed to store file ({e.response.status_code}): {e.response.text}[/bold red]\n")
+    except Exception as e:
+        console.print(f"[bold red]Failed to encrypt file: {e}[/bold red]\n")
+
+
+def _handle_save_file_item(
+    api: ApiClient,
+    svk: bytes,
+    item_id: Optional[str] = None,
+    dest_path: Optional[str] = None,
+) -> None:
+    """Decrypts an encrypted file item from the vault and writes it to disk with 0600 permissions."""
+    try:
+        resolved = _fetch_decrypted_item_by_id(api=api, svk=svk, item_id=item_id)
+        if not resolved:
+            return
+        _, data = resolved
+        if data.get("item_type") != "file" or "content_b64" not in data:
+            console.print("[bold red]Error: Selected vault item is not an encrypted file.[/bold red]\n")
+            return
+
+        default_name = data.get("filename", "recovered_file")
+        out_path_str = dest_path or Prompt.ask("Save decrypted file to", default=default_name).strip()
+        out_path = Path(out_path_str.strip("\"'")).expanduser()
+        if out_path.parent and not out_path.parent.exists():
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+
+        out_path.write_bytes(base64.b64decode(data["content_b64"]))
+        try:
+            os.chmod(out_path, 0o600)
+        except OSError:
+            pass
+        console.print(f"[bold green]✓ Decrypted file saved to [white]{out_path}[/white] (mode 0600).[/bold green]\n")
+    except httpx.HTTPStatusError as e:
+        console.print(f"[bold red]Failed to fetch file ({e.response.status_code}): {e.response.text}[/bold red]\n")
+    except Exception as e:
+        console.print(f"[bold red]Failed to save file: {e}[/bold red]\n")
+
+
+def _ensure_sharing_keys(api: ApiClient, svk: bytes) -> bytes:
+    """Fetches the user's X25519 private key (or generates & uploads a new keypair if none exists)."""
+    try:
+        keys = api.get_my_sharing_keys()
+        return unwrap_x25519_private_key(
+            svk=svk,
+            encrypted_priv_b64=keys["encrypted_x25519_private_key"],
+            nonce_b64=keys["x25519_priv_nonce"],
+            auth_tag_b64=keys["x25519_priv_auth_tag"],
+        )
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code != 404:
+            raise
+        bundle = generate_x25519_keypair(svk=svk)
+        api.upload_sharing_keys(bundle)
+        return unwrap_x25519_private_key(
+            svk=svk,
+            encrypted_priv_b64=bundle["encrypted_x25519_private_key"],
+            nonce_b64=bundle["x25519_priv_nonce"],
+            auth_tag_b64=bundle["x25519_priv_auth_tag"],
+        )
+
+
+def _handle_share_vault_item(
+    api: ApiClient,
+    svk: bytes,
+    item_id: Optional[str] = None,
+    recipient_email: Optional[str] = None,
+) -> None:
+    """End-to-end encrypts a vault item for another user using their X25519 public key."""
+    try:
+        resolved = _fetch_decrypted_item_by_id(api=api, svk=svk, item_id=item_id)
+        if not resolved:
+            return
+        _, data = resolved
+
+        if not recipient_email:
+            recipient_email = Prompt.ask("Enter recipient email").strip().lower()
+        if not recipient_email:
+            console.print("[yellow]Share cancelled (no recipient specified).[/yellow]\n")
+            return
+
+        with console.status("[bold green]Fetching recipient public key & encrypting share...[/bold green]"):
+            _ensure_sharing_keys(api=api, svk=svk)
+            rec = api.get_recipient_public_key(recipient_email)
+            share_id = str(uuid.uuid4())
+            enc = encrypt_shared_item(
+                recipient_public_key_b64=rec["x25519_public_key"],
+                share_id=share_id,
+                plaintext=json.dumps(data, ensure_ascii=False),
+            )
+            api.create_shared_item(
+                {
+                    "id": share_id,
+                    "recipient_email": recipient_email,
+                    **enc,
+                }
+            )
+        console.print(
+            f"[bold green]✓ Shared '{data.get('title', 'item')}' end-to-end encrypted with {recipient_email}![/bold green] "
+            f"[dim](Share ID: {share_id})[/dim]\n"
+        )
+    except httpx.HTTPStatusError as e:
+        try:
+            detail = e.response.json().get("detail", e.response.text)
+        except Exception:
+            detail = e.response.text
+        console.print(f"[bold red]Share failed ({e.response.status_code}): {detail}[/bold red]\n")
+    except Exception as e:
+        console.print(f"[bold red]Share failed: {e}[/bold red]\n")
+
+
+def _handle_list_shared_items(api: ApiClient, svk: bytes) -> None:
+    """Lists incoming (decrypted in RAM) and outgoing shared vault items."""
+    try:
+        with console.status("[bold green]Fetching & decrypting shared items...[/bold green]"):
+            priv_bytes = _ensure_sharing_keys(api=api, svk=svk)
+            data = api.list_shared_items()
+
+        incoming = data.get("incoming", [])
+        outgoing = data.get("outgoing", [])
+
+        if not incoming and not outgoing:
+            console.print("[dim]No shared items found.[/dim]\n")
+            return
+
+        if incoming:
+            in_table = Table(title="📥 Shared With You", show_lines=True, header_style="bold cyan")
+            in_table.add_column("Share ID", style="dim", no_wrap=True)
+            in_table.add_column("From", style="green")
+            in_table.add_column("Title", style="bold cyan")
+            in_table.add_column("Username", style="white")
+            in_table.add_column("Password", style="yellow", no_wrap=True)
+            for s in incoming:
+                try:
+                    pt = decrypt_shared_item(
+                        my_private_key_bytes=priv_bytes,
+                        share_id=str(s["id"]),
+                        ephemeral_public_key_b64=s["ephemeral_public_key"],
+                        wrapped_item_key_b64=s["wrapped_item_key"],
+                        wrapped_key_nonce_b64=s["wrapped_key_nonce"],
+                        wrapped_key_auth_tag_b64=s["wrapped_key_auth_tag"],
+                        item_nonce_b64=s["item_nonce"],
+                        item_ciphertext_b64=s["item_ciphertext"],
+                        item_auth_tag_b64=s["item_auth_tag"],
+                    )
+                    item = json.loads(pt)
+                    in_table.add_row(
+                        str(s["id"]),
+                        s["sender_email"],
+                        item.get("title", "<No Title>"),
+                        item.get("username", "-"),
+                        item.get("password", "-"),
+                    )
+                except Exception:
+                    in_table.add_row(str(s["id"]), s["sender_email"], "[red]DECRYPTION FAILED[/red]", "-", "-")
+            console.print(in_table)
+
+        if outgoing:
+            out_table = Table(title="📤 Shared By You", show_lines=True, header_style="bold magenta")
+            out_table.add_column("Share ID", style="dim", no_wrap=True)
+            out_table.add_column("To", style="green")
+            out_table.add_column("Shared At", style="dim")
+            for s in outgoing:
+                out_table.add_row(str(s["id"]), s["recipient_email"], str(s["created_at"]))
+            console.print(out_table)
+
+        console.print()
+    except httpx.HTTPStatusError as e:
+        console.print(f"[bold red]Failed to fetch shared items ({e.response.status_code}): {e.response.text}[/bold red]\n")
+    except Exception as e:
+        console.print(f"[bold red]Failed to list shared items: {e}[/bold red]\n")
+
+
+def _handle_unshare_item(api: ApiClient, share_id: str) -> None:
+    """Revokes/removes a shared vault item by its Share ID."""
+    try:
+        with console.status("[bold yellow]Revoking share...[/bold yellow]"):
+            api.delete_shared_item(share_id=share_id)
+        console.print(f"[bold green]✓ Share {share_id} removed.[/bold green]\n")
+    except httpx.HTTPStatusError as e:
+        console.print(f"[bold red]Failed to remove share ({e.response.status_code}): {e.response.text}[/bold red]\n")
 
 
 def _handle_copy_vault_item(
@@ -1572,26 +2001,38 @@ def _handle_import_vault(
 
 
 def _print_help_table() -> None:
-    """Displays available interactive commands."""
-    table = Table(title="Available Interactive Commands", show_header=True)
-    table.add_column("Command", style="bold cyan")
+    """Displays available interactive commands grouped by category."""
+    table = Table(
+        title="📖 SecureBox Command Guide",
+        box=box.ROUNDED,
+        show_header=True,
+        header_style="bold cyan",
+        border_style="bright_blue",
+    )
+    table.add_column("Category", style="bold magenta", no_wrap=True)
+    table.add_column("Command", style="bold cyan", no_wrap=True)
     table.add_column("Description", style="white")
-    table.add_row("list [--reveal]", "Fetch and decrypt vault items (passwords masked by default)")
-    table.add_row("show <# | id>", "Reveal full details and strength for a single item")
-    table.add_row("copy <# | id>", "Copy item password to clipboard (auto-clears in 20s)")
-    table.add_row("add", "Prompt for credentials, encrypt locally, and store")
-    table.add_row("update <# | id>", "Update an existing item with fresh encryption")
-    table.add_row("search [query] [--reveal]", "Search vault items in memory by keyword")
-    table.add_row("delete <# | id>", "Delete an item permanently by # or UUID")
-    table.add_row("generate (or gen)", "Generate a CSPRNG password or Diceware passphrase")
-    table.add_row("health (or audit)", "Check for weak or reused passwords in your vault")
-    table.add_row("rotate (or passwd)", "Rotate master password instantly via O(1) key re-wrapping")
-    table.add_row("2fa setup", "Set up TOTP two-factor authentication")
-    table.add_row("2fa disable", "Disable two-factor authentication")
-    table.add_row("export [path]", "Export vault to encrypted JSON, plaintext JSON, or CSV")
-    table.add_row("import [path]", "Import vault items from JSON or CSV backup")
-    table.add_row("help", "Show this list of commands")
-    table.add_row("exit / quit", "Purge keys from RAM and exit the application")
+
+    table.add_row("Vault", "list [--reveal]", "List vault items (passwords masked by default)")
+    table.add_row("", "show <# | id>", "Reveal details, strength & password history")
+    table.add_row("", "copy <# | id>", "Copy password to clipboard (auto-clears in 20s)")
+    table.add_row("", "add", "Encrypt and store a new login")
+    table.add_row("", "update <# | id>", "Edit item (keeps last 5 passwords in history)")
+    table.add_row("", "search [query] [--reveal]", "Search decrypted items in RAM")
+    table.add_section()
+    table.add_row("Files & Trash", "add-file [path]", "Encrypt & store a small file (SSH key, .env)")
+    table.add_row("", "save-file <# | id> [dest]", "Decrypt & save file to disk (0600)")
+    table.add_row("", "delete <# | id>", "Move item to Trash (soft delete)")
+    table.add_row("", "trash / restore / purge", "Manage soft-deleted items in Trash")
+    table.add_section()
+    table.add_row("Sharing & I/O", "share <# | id> <email>", "E2E share item via X25519")
+    table.add_row("", "shared / unshare <id>", "View incoming/outgoing shares or revoke")
+    table.add_row("", "export [path] / import [path]", "Backup or restore (encrypted JSON / CSV)")
+    table.add_section()
+    table.add_row("Security & UI", "generate (gen) / health", "Generate secrets or audit weak/reused items")
+    table.add_row("", "rotate / 2fa setup | disable", "Rotate master password or manage TOTP 2FA")
+    table.add_row("", "clear / help / exit", "Clear screen, show help, or lock vault")
+
     console.print(table)
     console.print()
 

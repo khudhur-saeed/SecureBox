@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from uuid import UUID
 from typing import List
 from fastapi import APIRouter, status, HTTPException, Depends
@@ -14,11 +15,17 @@ router = APIRouter(prefix="/vault", tags=["Vault Items"])
 
 @router.get("", response_model=VaultListResponse)
 async def get_vault_items(
+    include_deleted: bool = False,
+    only_deleted: bool = False,
     db: AsyncSession = Depends(get_async_db),
     current_user: User = Depends(get_current_user),
 ):
     # 1. Fetch records for the authenticated user only
     query = select(VaultItem).where(VaultItem.user_id == current_user.id)
+    if only_deleted:
+        query = query.where(VaultItem.deleted_at.is_not(None))
+    elif not include_deleted:
+        query = query.where(VaultItem.deleted_at.is_(None))
     result = await db.execute(query)
     items = result.scalars().all()
 
@@ -26,12 +33,10 @@ async def get_vault_items(
     response_items = [
         VaultItemResponse(
             id=item.id,
-            user_id=item.user_id,
             nonce=base64.b64encode(item.nonce).decode('utf-8'),
             ciphertext=base64.b64encode(item.ciphertext).decode('utf-8'),
             auth_tag=base64.b64encode(item.auth_tag).decode('utf-8'),
-            created_at=item.created_at,
-            updated_at=item.updated_at,
+            deleted_at=item.deleted_at,
         )
         for item in items
     ]
@@ -99,6 +104,7 @@ async def create_vault_item(
 @router.delete("/{item_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_vault_item(
     item_id: UUID,
+    permanent: bool = False,
     current_user: User = Depends(get_current_user), 
     db: AsyncSession = Depends(get_async_db),
 ):
@@ -115,9 +121,45 @@ async def delete_vault_item(
             detail="There is no matching vault item!"
         )
 
-    await db.delete(vault_item)
+    if permanent:
+        await db.delete(vault_item)
+    else:
+        vault_item.deleted_at = datetime.now(timezone.utc)
     await db.commit()
     return None
+
+
+@router.post("/{item_id}/restore", response_model=VaultItemResponse)
+async def restore_vault_item(
+    item_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_async_db),
+):
+    query = select(VaultItem).where(
+        VaultItem.id == item_id,
+        VaultItem.user_id == current_user.id,
+        VaultItem.deleted_at.is_not(None),
+    )
+    result = await db.execute(query)
+    vault_item = result.scalar_one_or_none()
+
+    if vault_item is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No deleted vault item found with that ID!",
+        )
+
+    vault_item.deleted_at = None
+    await db.commit()
+    await db.refresh(vault_item)
+
+    return VaultItemResponse(
+        id=vault_item.id,
+        nonce=base64.b64encode(vault_item.nonce).decode("utf-8"),
+        ciphertext=base64.b64encode(vault_item.ciphertext).decode("utf-8"),
+        auth_tag=base64.b64encode(vault_item.auth_tag).decode("utf-8"),
+        deleted_at=vault_item.deleted_at,
+    )
     
 @router.put("/{item_id}", response_model=VaultItemResponse)
 async def update_vault_item(

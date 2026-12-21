@@ -173,9 +173,16 @@ class ApiClient:
     # Protected Vault Endpoints
     # --------------------------------------------------------------------------
 
-    def list_vault_items(self) -> List[Dict[str, Any]]:
-        """Fetches all encrypted vault items for the authenticated user from the backend."""
-        response = self.client.get("/api/v1/vault")
+    def list_vault_items(
+        self, include_deleted: bool = False, only_deleted: bool = False
+    ) -> List[Dict[str, Any]]:
+        """Fetches encrypted vault items for the authenticated user from the backend."""
+        params = {}
+        if include_deleted:
+            params["include_deleted"] = "true"
+        if only_deleted:
+            params["only_deleted"] = "true"
+        response = self.client.get("/api/v1/vault", params=params)
         response.raise_for_status()
         data = response.json()
         return data.get("items", [])
@@ -198,11 +205,18 @@ class ApiClient:
         response.raise_for_status()
         return response.json()
 
-    def delete_vault_item(self, item_id: str) -> bool:
-        """Requests permanent deletion of a specific vault item by its UUID."""
-        response = self.client.delete(f"/api/v1/vault/{item_id}")
+    def delete_vault_item(self, item_id: str, permanent: bool = False) -> bool:
+        """Soft-deletes (or permanently purges) a specific vault item by its UUID."""
+        params = {"permanent": "true"} if permanent else {}
+        response = self.client.delete(f"/api/v1/vault/{item_id}", params=params)
         response.raise_for_status()
         return response.status_code == 204
+
+    def restore_vault_item(self, item_id: str) -> Dict[str, Any]:
+        """Restores a soft-deleted vault item from the trash."""
+        response = self.client.post(f"/api/v1/vault/{item_id}/restore")
+        response.raise_for_status()
+        return response.json()
 
     def update_vault_item(self, item_id: str, nonce_b64: str, auth_tag_b64: str, ciphertext_b64: str) -> dict:
         """Sends updated encrypted item data to the server."""
@@ -240,3 +254,37 @@ class ApiClient:
         response = self.client.put("/api/v1/auth/rotate-password", json=payload)
         response.raise_for_status()
         return response.json()
+
+    # --------------------------------------------------------------------------
+    # End-to-End Encrypted Sharing Endpoints
+    # --------------------------------------------------------------------------
+
+    def upload_sharing_keys(self, payload: Dict[str, str]) -> Dict[str, Any]:
+        response = self.client.put("/api/v1/sharing/keys", json=payload)
+        response.raise_for_status()
+        return response.json()
+
+    def get_my_sharing_keys(self) -> Dict[str, Any]:
+        response = self.client.get("/api/v1/sharing/keys")
+        response.raise_for_status()
+        return response.json()
+
+    def get_recipient_public_key(self, email: str) -> Dict[str, Any]:
+        response = self.client.get(f"/api/v1/sharing/public-key/{email}")
+        response.raise_for_status()
+        return response.json()
+
+    def create_shared_item(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        response = self.client.post("/api/v1/sharing/items", json=payload)
+        response.raise_for_status()
+        return response.json()
+
+    def list_shared_items(self) -> Dict[str, Any]:
+        response = self.client.get("/api/v1/sharing/items")
+        response.raise_for_status()
+        return response.json()
+
+    def delete_shared_item(self, share_id: str) -> bool:
+        response = self.client.delete(f"/api/v1/sharing/items/{share_id}")
+        response.raise_for_status()
+        return response.status_code == 204

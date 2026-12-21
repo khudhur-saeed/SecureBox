@@ -129,6 +129,26 @@ class User(Base, TimestampMixin):
         nullable=True,
     )
 
+    x25519_public_key: Mapped[Optional[bytes]] = mapped_column(
+        BYTEA,
+        nullable=True,
+    )
+
+    encrypted_x25519_private_key: Mapped[Optional[bytes]] = mapped_column(
+        BYTEA,
+        nullable=True,
+    )
+
+    x25519_priv_nonce: Mapped[Optional[bytes]] = mapped_column(
+        BYTEA,
+        nullable=True,
+    )
+
+    x25519_priv_auth_tag: Mapped[Optional[bytes]] = mapped_column(
+        BYTEA,
+        nullable=True,
+    )
+
     
     auth_challenges: Mapped[List["AuthChallenge"]] = relationship(
         back_populates="user", 
@@ -204,4 +224,52 @@ class VaultItem(Base, TimestampMixin):
         nullable=False
     )
 
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        index=True,
+    )
+
     user: Mapped["User"] = relationship(back_populates="vault_items")
+
+
+class SharedVaultItem(Base, TimestampMixin):
+    """End-to-end encrypted vault item shared between two users via X25519."""
+    __tablename__ = "shared_vault_items"
+
+    __table_args__ = (
+        CheckConstraint("OCTET_LENGTH(ephemeral_public_key) = 32", name="check_share_eph_pub_len"),
+        CheckConstraint("OCTET_LENGTH(wrapped_key_nonce) = 12", name="check_share_wrap_nonce_len"),
+        CheckConstraint("OCTET_LENGTH(wrapped_key_auth_tag) = 16", name="check_share_wrap_tag_len"),
+        CheckConstraint("OCTET_LENGTH(item_nonce) = 12", name="check_share_item_nonce_len"),
+        CheckConstraint("OCTET_LENGTH(item_auth_tag) = 16", name="check_share_item_tag_len"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        default=uuid.uuid4,
+        primary_key=True,
+    )
+
+    sender_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+
+    recipient_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+
+    ephemeral_public_key: Mapped[bytes] = mapped_column(BYTEA, nullable=False)
+    wrapped_item_key: Mapped[bytes] = mapped_column(BYTEA, nullable=False)
+    wrapped_key_nonce: Mapped[bytes] = mapped_column(BYTEA, nullable=False)
+    wrapped_key_auth_tag: Mapped[bytes] = mapped_column(BYTEA, nullable=False)
+    item_nonce: Mapped[bytes] = mapped_column(BYTEA, nullable=False)
+    item_ciphertext: Mapped[bytes] = mapped_column(BYTEA, nullable=False)
+    item_auth_tag: Mapped[bytes] = mapped_column(BYTEA, nullable=False)
+
+    sender: Mapped["User"] = relationship(foreign_keys=[sender_id])
+    recipient: Mapped["User"] = relationship(foreign_keys=[recipient_id])

@@ -1,5 +1,6 @@
+from datetime import datetime
 from uuid import UUID
-from typing import List
+from typing import List, Optional
 from pydantic import BaseModel, Field
 
 class VaultItemCreateRequest(BaseModel):
@@ -15,6 +16,7 @@ class VaultItemResponse(BaseModel):
     nonce: str
     ciphertext: str
     auth_tag: str
+    deleted_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True

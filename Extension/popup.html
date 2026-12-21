@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>SecureBox</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      width: 320px;
+      margin: 0;
+      padding: 14px;
+      background: #0f172a;
+      color: #e2e8f0;
+    }
+    h2 { margin: 0 0 10px; font-size: 16px; color: #38bdf8; }
+    input {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 8px;
+      margin-bottom: 8px;
+      border-radius: 6px;
+      border: 1px solid #334155;
+      background: #1e293b;
+      color: #f8fafc;
+    }
+    button {
+      padding: 7px 12px;
+      border: none;
+      border-radius: 6px;
+      background: #0284c7;
+      color: #fff;
+      cursor: pointer;
+      font-weight: 600;
+    }
+    button.secondary { background: #475569; }
+    .row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 8px;
+      margin-top: 6px;
+      background: #1e293b;
+      border-radius: 6px;
+    }
+    .meta { font-size: 12px; color: #94a3b8; }
+    #status { font-size: 12px; margin-top: 8px; color: #fca5a5; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <h2>SecureBox Zero-Knowledge</h2>
+
+  <div id="unlock-view">
+    <input id="email" type="email" placeholder="Email" />
+    <input id="password" type="password" placeholder="Master Password" />
+    <input id="totp" type="text" placeholder="2FA Code (if enabled)" />
+    <button id="unlock-btn">Unlock Vault</button>
+  </div>
+
+  <div id="vault-view" class="hidden">
+    <div style="display:flex; gap:6px; margin-bottom:8px;">
+      <input id="search" type="text" placeholder="Search credentials..." style="margin-bottom:0;" />
+      <button id="lock-btn" class="secondary">Lock</button>
+    </div>
+    <div id="results"></div>
+  </div>
+
+  <div id="status"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

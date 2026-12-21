@@ -1,7 +1,10 @@
 import os, base64, json
 from typing import Any, Dict, List, Tuple
 from argon2.low_level import hash_secret_raw, Type 
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import x25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 import hmac
 import hashlib
 
@@ -333,3 +336,132 @@ def decrypt_export_data(payload: Dict[str, Any], passphrase: str) -> List[Dict[s
     if not isinstance(items, list):
         raise ValueError("Decrypted export payload is missing 'items' list.")
     return items
+
+
+X25519_PRIV_AD = b"securebox-x25519-priv-v1"
+SHARE_HKDF_INFO = b"securebox-share-v1"
+
+
+def generate_x25519_keypair(svk: bytes) -> Dict[str, str]:
+    """Generates an X25519 keypair and wraps the private key with the user's SVK."""
+    priv = x25519.X25519PrivateKey.generate()
+    pub = priv.public_key()
+
+    raw_pub = pub.public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    raw_priv = priv.private_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PrivateFormat.Raw,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+
+    nonce = os.urandom(12)
+    encrypted_blob = AESGCM(svk).encrypt(nonce=nonce, data=raw_priv, associated_data=X25519_PRIV_AD)
+    return {
+        "x25519_public_key": base64.b64encode(raw_pub).decode("utf-8"),
+        "encrypted_x25519_private_key": base64.b64encode(encrypted_blob[:-16]).decode("utf-8"),
+        "x25519_priv_nonce": base64.b64encode(nonce).decode("utf-8"),
+        "x25519_priv_auth_tag": base64.b64encode(encrypted_blob[-16:]).decode("utf-8"),
+    }
+
+
+def unwrap_x25519_private_key(
+    svk: bytes,
+    encrypted_priv_b64: str,
+    nonce_b64: str,
+    auth_tag_b64: str,
+) -> bytes:
+    """Decrypts the user's 32-byte X25519 private key using their SVK."""
+    payload = base64.b64decode(encrypted_priv_b64) + base64.b64decode(auth_tag_b64)
+    return AESGCM(svk).decrypt(
+        nonce=base64.b64decode(nonce_b64),
+        data=payload,
+        associated_data=X25519_PRIV_AD,
+    )
+
+
+def _derive_share_wrap_key(shared_secret: bytes) -> bytes:
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=None,
+        info=SHARE_HKDF_INFO,
+    ).derive(shared_secret)
+
+
+def encrypt_shared_item(
+    recipient_public_key_b64: str,
+    share_id: str,
+    plaintext: str,
+) -> Dict[str, str]:
+    """
+    Encrypts a vault item for a recipient using an ephemeral X25519 key exchange
+    and a fresh per-share AES-256-GCM item key.
+    """
+    recipient_pub = x25519.X25519PublicKey.from_public_bytes(
+        base64.b64decode(recipient_public_key_b64)
+    )
+    eph_priv = x25519.X25519PrivateKey.generate()
+    eph_pub_raw = eph_priv.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+
+    shared_secret = eph_priv.exchange(recipient_pub)
+    wrap_key = _derive_share_wrap_key(shared_secret)
+
+    item_key = os.urandom(32)
+    wrap_nonce = os.urandom(12)
+    wrapped_blob = AESGCM(wrap_key).encrypt(
+        nonce=wrap_nonce,
+        data=item_key,
+        associated_data=share_id.encode("utf-8"),
+    )
+
+    item_enc = encrypt_vault_item(svk=item_key, item_id=share_id, plaintext=plaintext)
+    return {
+        "ephemeral_public_key": base64.b64encode(eph_pub_raw).decode("utf-8"),
+        "wrapped_item_key": base64.b64encode(wrapped_blob[:-16]).decode("utf-8"),
+        "wrapped_key_nonce": base64.b64encode(wrap_nonce).decode("utf-8"),
+        "wrapped_key_auth_tag": base64.b64encode(wrapped_blob[-16:]).decode("utf-8"),
+        "item_nonce": item_enc["nonce"],
+        "item_ciphertext": item_enc["ciphertext"],
+        "item_auth_tag": item_enc["auth_tag"],
+    }
+
+
+def decrypt_shared_item(
+    my_private_key_bytes: bytes,
+    share_id: str,
+    ephemeral_public_key_b64: str,
+    wrapped_item_key_b64: str,
+    wrapped_key_nonce_b64: str,
+    wrapped_key_auth_tag_b64: str,
+    item_nonce_b64: str,
+    item_ciphertext_b64: str,
+    item_auth_tag_b64: str,
+) -> str:
+    """Decrypts an incoming X25519-shared vault item using the recipient's private key."""
+    my_priv = x25519.X25519PrivateKey.from_private_bytes(my_private_key_bytes)
+    eph_pub = x25519.X25519PublicKey.from_public_bytes(
+        base64.b64decode(ephemeral_public_key_b64)
+    )
+    shared_secret = my_priv.exchange(eph_pub)
+    wrap_key = _derive_share_wrap_key(shared_secret)
+
+    wrapped_payload = base64.b64decode(wrapped_item_key_b64) + base64.b64decode(wrapped_key_auth_tag_b64)
+    item_key = AESGCM(wrap_key).decrypt(
+        nonce=base64.b64decode(wrapped_key_nonce_b64),
+        data=wrapped_payload,
+        associated_data=share_id.encode("utf-8"),
+    )
+
+    return decrypt_vault_item(
+        svk=item_key,
+        item_id=share_id,
+        nonce_b64=item_nonce_b64,
+        ciphertext_b64=item_ciphertext_b64,
+        auth_tag_b64=item_auth_tag_b64,
+    )
