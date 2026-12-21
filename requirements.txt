@@ -21,6 +21,7 @@ Mako==1.4.1
 markdown-it-py==4.2.0
 MarkupSafe==3.0.3
 mdurl==0.1.2
+prompt_toolkit==3.0.53
 pycparser==3.0
 pydantic==2.13.4
 pydantic-settings==2.15.0
@@ -37,3 +38,4 @@ typer==0.27.1
 typing-inspection==0.4.3
 typing_extensions==4.16.0
 uvicorn==0.52.3
+wcwidth==0.9.6

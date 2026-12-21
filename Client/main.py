@@ -4,8 +4,9 @@ import os
 import sys
 import hmac
 import hashlib
+import time
 import uuid
-from typing import Optional
+from typing import Dict, Optional
 from datetime import datetime
 import httpx
 from rich.console import Console
@@ -15,6 +16,8 @@ from rich.table import Table
 import typer
 
 from Client.api_client import ApiClient
+from Client.clipboard import copy_to_clipboard
+from Client.config import load_saved_email, save_email
 from Client.crypto import (
     decrypt_vault_item,
     derive_master_keys, 
@@ -49,6 +52,14 @@ console = Console()
 # ------------------------------------------------------------------------------
 
 
+def _prompt_email(prompt_text: str = "Enter your email") -> str:
+    """Prompts for an email address, defaulting to the last-saved email if present."""
+    saved_email = load_saved_email()
+    if saved_email:
+        return typer.prompt(prompt_text, default=saved_email).strip().lower()
+    return typer.prompt(prompt_text).strip().lower()
+
+
 @app.command()
 def register(
     server_url: str = typer.Option(
@@ -63,7 +74,7 @@ def register(
         )
     )
 
-    email = typer.prompt("Enter your email").strip().lower()
+    email = _prompt_email("Enter your email")
     password = typer.prompt(
         "Enter your master password",
         hide_input=True,
@@ -139,6 +150,7 @@ def register(
         console.print(
             f"\n[bold green]✓ Account registered successfully for {email}![/bold green]"
         )
+        save_email(email)
         # Prominently display the Emergency Recovery Key
         recovery_panel = Panel(
             f"[bold yellow]{recovery_code}[/bold yellow]\n\n"
@@ -188,7 +200,7 @@ def login(
         )
     )
 
-    email = typer.prompt("Enter your email").strip().lower()
+    email = _prompt_email("Enter your email")
     password = typer.prompt("Enter your master password", hide_input=True)
 
     api = ApiClient(base_url=server_url)
@@ -257,6 +269,7 @@ def login(
         console.print(
             f"\n[bold green]✓ Successfully authenticated as [white]{email}[/white]![/bold green]\n"
         )
+        save_email(email)
 
         # Start interactive vault session loop
         _interactive_vault_session(api=api, svk=svk, user_email=email)
@@ -287,7 +300,7 @@ def recover(
         )
     )
 
-    email = typer.prompt("Enter your registered email").strip().lower()
+    email = _prompt_email("Enter your registered email")
     recovery_code = typer.prompt("Enter your Emergency Recovery Key").strip()
 
     if not email or not recovery_code:
@@ -384,6 +397,7 @@ def recover(
             )
 
         console.print("\n[bold green]✓ Account recovered successfully! Your Master Password has been reset.[/bold green]\n")
+        save_email(email)
 
         recovery_panel = Panel(
             f"[bold yellow]{new_recovery_code}[/bold yellow]\n\n"
@@ -412,18 +426,105 @@ def recover(
 # ------------------------------------------------------------------------------
 
 
-def _interactive_vault_session(api: ApiClient, svk: bytes, user_email: str) -> None:
-    """Maintains an interactive CLI session holding the derived MEK in memory."""
+DEFAULT_IDLE_TIMEOUT_SECONDS = 300  # 5 minutes
+
+SHELL_COMMANDS = [
+    "list",
+    "list --reveal",
+    "show",
+    "copy",
+    "add",
+    "update",
+    "search",
+    "delete",
+    "generate",
+    "health",
+    "export",
+    "import",
+    "rotate",
+    "2fa setup",
+    "2fa disable",
+    "help",
+    "exit",
+]
+
+
+def _create_prompt_session():
+    """Creates an in-memory prompt_toolkit session with arrow-key dropdown completion."""
+    if not sys.stdin.isatty():
+        return None
+    try:
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.completion import WordCompleter
+        from prompt_toolkit.history import InMemoryHistory
+        from prompt_toolkit.shortcuts import CompleteStyle
+
+        completer = WordCompleter(
+            SHELL_COMMANDS,
+            ignore_case=True,
+            sentence=True,
+        )
+        return PromptSession(
+            completer=completer,
+            history=InMemoryHistory(),
+            complete_while_typing=False,
+            complete_style=CompleteStyle.READLINE_LIKE,
+        )
+    except Exception:
+        return None
+
+
+def _prompt_vault_command(session, user_email: str) -> str:
+    """Reads the next vault command using prompt_toolkit (if TTY) or Rich Prompt."""
+    if session is not None:
+        from prompt_toolkit.formatted_text import HTML
+
+        return session.prompt(
+            HTML(f"<b><ansicyan>securebox</ansicyan></b> (<ansigreen>{user_email}</ansigreen>): ")
+        ).strip()
+    return Prompt.ask(f"[bold cyan]securebox[/bold cyan] ([green]{user_email}[/green])").strip()
+
+
+def _resolve_item_id(target: Optional[str], index_map: Dict[str, str]) -> Optional[str]:
+    """Resolves a 1-based row index (e.g. '1') to its UUID, or returns the raw UUID."""
+    if not target:
+        return None
+    cleaned = target.strip()
+    return index_map.get(cleaned, cleaned)
+
+
+def _mask_password(password: str, reveal: bool = False) -> str:
+    """Masks passwords by default to prevent shoulder-surfing."""
+    return password if reveal else "••••••••"
+
+
+def _interactive_vault_session(
+    api: ApiClient,
+    svk: bytes,
+    user_email: str,
+    idle_timeout_seconds: int = DEFAULT_IDLE_TIMEOUT_SECONDS,
+) -> None:
+    """Maintains an interactive CLI session holding the derived SVK in memory."""
+    session = _create_prompt_session()
+    index_map: Dict[str, str] = {}
+    last_activity = time.monotonic()
+
     console.print(
-        f"[dim]Type [bold cyan]help[/bold cyan] for commands or [bold cyan]exit[/bold cyan] to lock vault and quit.[/dim]\n"
+        f"[dim]Type [bold cyan]help[/bold cyan] for commands, use [bold cyan]↑/↓[/bold cyan] or [bold cyan]Tab[/bold cyan] to browse commands, "
+        f"or [bold cyan]exit[/bold cyan] to lock vault (auto-locks after {idle_timeout_seconds // 60}m idle).[/dim]\n"
     )
 
     while True:
         try:
-            command = (
-                Prompt.ask(f"[bold cyan]securebox[/bold cyan] ([green]{user_email}[/green])")
-                .strip()
-            )
+            command = _prompt_vault_command(session=session, user_email=user_email)
+
+            now = time.monotonic()
+            if now - last_activity > idle_timeout_seconds:
+                console.print(
+                    "\n[bold yellow]⏱️  Session timed out due to inactivity. Locking vault and purging keys from memory.[/bold yellow]"
+                )
+                break
+            last_activity = now
 
             if not command:
                 continue
@@ -439,31 +540,59 @@ def _interactive_vault_session(api: ApiClient, svk: bytes, user_email: str) -> N
             elif cmd_lower == "help":
                 _print_help_table()
 
-            elif cmd_lower == "list":
-                _handle_list_vault(api=api, svk=svk)
+            elif cmd_lower == "list" or cmd_lower.startswith("list "):
+                reveal = "--reveal" in cmd_lower.split() or "-r" in cmd_lower.split()
+                _handle_list_vault(api=api, svk=svk, reveal=reveal, index_map=index_map)
+
+            elif cmd_lower == "show" or cmd_lower.startswith("show "):
+                parts = command.split(maxsplit=1)
+                target = _resolve_item_id(parts[1] if len(parts) > 1 else None, index_map)
+                _handle_show_vault_item(api=api, svk=svk, item_id=target)
+
+            elif cmd_lower == "copy" or cmd_lower.startswith("copy "):
+                parts = command.split(maxsplit=1)
+                target = _resolve_item_id(parts[1] if len(parts) > 1 else None, index_map)
+                _handle_copy_vault_item(api=api, svk=svk, item_id=target)
 
             elif cmd_lower == "add":
                 _handle_add_vault_item(api=api, svk=svk)
 
             elif cmd_lower.startswith("update"):
-                parts = command.split()
-                item_id = parts[1] if len(parts) > 1 else None
+                parts = command.split(maxsplit=1)
+                item_id = _resolve_item_id(parts[1] if len(parts) > 1 else None, index_map)
                 _handle_update_vault_item(api=api, svk=svk, item_id=item_id)
 
             elif cmd_lower.startswith("delete"):
-                parts = command.split()
+                parts = command.split(maxsplit=1)
                 if len(parts) < 2:
                     console.print(
-                        "[bold red]Usage: delete <item_uuid>[/bold red]"
+                        "[bold red]Usage: delete <# or item_uuid>[/bold red]"
                     )
                 else:
-                    _handle_delete_vault_item(api=api, item_id=parts[1])
+                    resolved = _resolve_item_id(parts[1], index_map)
+                    if resolved:
+                        _handle_delete_vault_item(api=api, item_id=resolved)
+
             elif cmd_lower.startswith("search"):
-                parts = command.split(maxsplit=1)
-                search_query = parts[1].strip() if len(parts) > 1 else None
-                _handle_search_vault(api=api, svk=svk, query=search_query)
+                raw_arg = command.split(maxsplit=1)[1].strip() if len(command.split(maxsplit=1)) > 1 else ""
+                tokens = raw_arg.split()
+                reveal = "--reveal" in tokens or "-r" in tokens
+                query_tokens = [t for t in tokens if t not in ("--reveal", "-r")]
+                search_query = " ".join(query_tokens) if query_tokens else None
+                _handle_search_vault(
+                    api=api,
+                    svk=svk,
+                    query=search_query,
+                    reveal=reveal,
+                    index_map=index_map,
+                )
+
             elif cmd_lower.startswith("generate") or cmd_lower == "gen":
                 _handle_generate_password(api=api, svk=svk)
+
+            elif cmd_lower in ("health", "audit"):
+                _handle_vault_health(api=api, svk=svk)
+
             elif cmd_lower in ["rotate-password", "rotate", "passwd"]:
                 _handle_rotate_password(api=api, svk=svk)
             elif cmd_lower == "2fa setup":
@@ -495,7 +624,12 @@ def _interactive_vault_session(api: ApiClient, svk: bytes, user_email: str) -> N
 # ------------------------------------------------------------------------------
 
 
-def _handle_list_vault(api: ApiClient, svk: bytes) -> None:
+def _handle_list_vault(
+    api: ApiClient,
+    svk: bytes,
+    reveal: bool = False,
+    index_map: Optional[Dict[str, str]] = None,
+) -> None:
     """Fetches encrypted items from server, decrypts locally, and prints a formatted table."""
     try:
         with console.status("[bold green]Fetching & decrypting vault items...[/bold green]"):
@@ -505,19 +639,25 @@ def _handle_list_vault(api: ApiClient, svk: bytes) -> None:
             console.print("[dim]Your vault is empty.[/dim]\n")
             return
 
+        if index_map is not None:
+            index_map.clear()
+
         table = Table(
             title="🔒 Your Decrypted Vault",
             show_lines=True,
             header_style="bold magenta",
         )
+        table.add_column("#", style="bold white", justify="right", no_wrap=True)
         table.add_column("Item ID", style="dim", no_wrap=True)
         table.add_column("Title / Service", style="bold cyan")
         table.add_column("Username / Email", style="green")
-        table.add_column("Password", style="yellow")
+        table.add_column("Password", style="yellow", no_wrap=True)
         table.add_column("Notes", style="dim")
 
-        for item in raw_items:
-            item_id = item["id"]
+        for idx, item in enumerate(raw_items, start=1):
+            item_id = str(item["id"])
+            if index_map is not None:
+                index_map[str(idx)] = item_id
             nonce_b64 = item["nonce"]
             ciphertext_b64 = item["ciphertext"]
             auth_tag_b64 = item["auth_tag"]
@@ -534,13 +674,14 @@ def _handle_list_vault(api: ApiClient, svk: bytes) -> None:
 
                 title = secret_data.get("title", "<No Title>")
                 username = secret_data.get("username", "<N/A>")
-                secret_pwd = secret_data.get("password", "********")
+                secret_pwd = _mask_password(secret_data.get("password", ""), reveal=reveal)
                 notes = secret_data.get("notes", "")
 
-                table.add_row(item_id, title, username, secret_pwd, notes)
+                table.add_row(str(idx), item_id, title, username, secret_pwd, notes)
 
             except Exception:
                 table.add_row(
+                    str(idx),
                     item_id,
                     "[bold red]DECRYPTION FAILED[/bold red]",
                     "-",
@@ -549,6 +690,10 @@ def _handle_list_vault(api: ApiClient, svk: bytes) -> None:
                 )
 
         console.print(table)
+        if not reveal:
+            console.print(
+                "[dim]Tip: Passwords are masked. Use [bold cyan]show <#>[/bold cyan], [bold cyan]copy <#>[/bold cyan], or [bold cyan]list --reveal[/bold cyan].[/dim]"
+            )
         console.print()
 
     except httpx.HTTPStatusError as e:
@@ -702,10 +847,15 @@ def _handle_delete_vault_item(api: ApiClient, item_id: str) -> None:
         console.print(
             f"[bold red]Failed to delete item ({e.response.status_code}): {e.response.text}[/bold red]"
         )
-def _handle_search_vault(api: ApiClient, svk: bytes, query: Optional[str] = None) -> None:
+def _handle_search_vault(
+    api: ApiClient,
+    svk: bytes,
+    query: Optional[str] = None,
+    reveal: bool = False,
+    index_map: Optional[Dict[str, str]] = None,
+) -> None:
     """Fetches encrypted items, decrypts them in RAM, and filters matches locally."""
     try:
-    
         if not query:
             query = Prompt.ask("[bold cyan]Enter search term (title, username, or notes)[/bold cyan]").strip()
 
@@ -715,7 +865,6 @@ def _handle_search_vault(api: ApiClient, svk: bytes, query: Optional[str] = None
 
         query_lower = query.lower()
 
-       
         with console.status("[bold green]Fetching & decrypting vault items in RAM...[/bold green]"):
             raw_items = api.list_vault_items()
 
@@ -725,7 +874,6 @@ def _handle_search_vault(api: ApiClient, svk: bytes, query: Optional[str] = None
 
         matching_rows = []
 
-     
         for item in raw_items:
             item_id = str(item["id"])
             nonce_b64 = item["nonce"]
@@ -744,7 +892,7 @@ def _handle_search_vault(api: ApiClient, svk: bytes, query: Optional[str] = None
 
                 title = secret_data.get("title", "<No Title>")
                 username = secret_data.get("username", "<N/A>")
-                secret_pwd = secret_data.get("password", "********")
+                secret_pwd = _mask_password(secret_data.get("password", ""), reveal=reveal)
                 notes = secret_data.get("notes", "")
 
                 searchable_text = f"{title} {username} {notes}".lower()
@@ -752,7 +900,6 @@ def _handle_search_vault(api: ApiClient, svk: bytes, query: Optional[str] = None
                     matching_rows.append((item_id, title, username, secret_pwd, notes))
 
             except Exception:
-               
                 if query_lower in "decryption failed integrity check failed":
                     matching_rows.append(
                         (item_id, "[bold red]DECRYPTION FAILED[/bold red]", "-", "-", "[red]Integrity check failed[/red]")
@@ -762,19 +909,25 @@ def _handle_search_vault(api: ApiClient, svk: bytes, query: Optional[str] = None
             console.print(f"[yellow]No matching items found for query:[/yellow] '{query}'\n")
             return
 
+        if index_map is not None:
+            index_map.clear()
+
         table = Table(
             title=f"🔍 Search Results for '{query}' ({len(matching_rows)} found)",
             show_lines=True,
             header_style="bold magenta",
         )
+        table.add_column("#", style="bold white", justify="right", no_wrap=True)
         table.add_column("Item ID", style="dim", no_wrap=True)
         table.add_column("Title / Service", style="bold cyan")
         table.add_column("Username / Email", style="green")
-        table.add_column("Password", style="yellow")
+        table.add_column("Password", style="yellow", no_wrap=True)
         table.add_column("Notes", style="dim")
 
-        for row in matching_rows:
-            table.add_row(*row)
+        for idx, row in enumerate(matching_rows, start=1):
+            if index_map is not None:
+                index_map[str(idx)] = row[0]
+            table.add_row(str(idx), *row)
 
         console.print(table)
         console.print()
@@ -785,6 +938,165 @@ def _handle_search_vault(api: ApiClient, svk: bytes, query: Optional[str] = None
         )
     except Exception as e:
         console.print(f"[bold red]An unexpected error occurred: {e}[/bold red]\n")
+
+
+def _fetch_decrypted_item_by_id(
+    api: ApiClient, svk: bytes, item_id: Optional[str]
+) -> Optional[tuple[str, dict]]:
+    """Fetches and decrypts a single vault item by UUID. Returns (item_id, data) or None."""
+    with console.status("[bold green]Fetching vault item...[/bold green]"):
+        raw_items = api.list_vault_items()
+
+    if not raw_items:
+        console.print("[dim]Your vault is empty.[/dim]\n")
+        return None
+
+    if not item_id:
+        item_id = Prompt.ask("Enter the # or Item ID").strip()
+
+    target_item = next((it for it in raw_items if str(it["id"]) == item_id), None)
+    if not target_item:
+        console.print(f"[bold red]Error: Item '{item_id}' not found in your vault.[/bold red]\n")
+        return None
+
+    plaintext_str = decrypt_vault_item(
+        svk=svk,
+        item_id=str(target_item["id"]),
+        nonce_b64=target_item["nonce"],
+        ciphertext_b64=target_item["ciphertext"],
+        auth_tag_b64=target_item["auth_tag"],
+    )
+    return str(target_item["id"]), json.loads(plaintext_str)
+
+
+def _handle_show_vault_item(
+    api: ApiClient, svk: bytes, item_id: Optional[str] = None
+) -> None:
+    """Displays full decrypted details (including password and entropy) for one vault item."""
+    try:
+        resolved = _fetch_decrypted_item_by_id(api=api, svk=svk, item_id=item_id)
+        if not resolved:
+            return
+        uid, data = resolved
+        pwd = data.get("password", "")
+        entropy_val, rating = calculate_entropy(pwd)
+        notes = data.get("notes", "") or "-"
+
+        panel = Panel(
+            f"[bold cyan]Title:[/bold cyan] {data.get('title', '<No Title>')}\n"
+            f"[bold green]Username:[/bold green] {data.get('username', '<N/A>')}\n"
+            f"[bold yellow]Password:[/bold yellow] {pwd}\n"
+            f"[bold white]Strength:[/bold white] {entropy_val} bits ({rating})\n"
+            f"[dim]Notes:[/dim] {notes}\n"
+            f"[dim]UUID:[/dim] {uid}",
+            title="[bold cyan]🔑 Vault Item Details[/bold cyan]",
+            border_style="cyan",
+            expand=False,
+        )
+        console.print(panel)
+        console.print()
+    except httpx.HTTPStatusError as e:
+        console.print(
+            f"[bold red]Failed to fetch vault item ({e.response.status_code}): {e.response.text}[/bold red]\n"
+        )
+    except Exception as e:
+        console.print(f"[bold red]Failed to display item: {e}[/bold red]\n")
+
+
+def _handle_copy_vault_item(
+    api: ApiClient, svk: bytes, item_id: Optional[str] = None
+) -> None:
+    """Copies an item's password to the clipboard and auto-clears it after 20 seconds."""
+    try:
+        resolved = _fetch_decrypted_item_by_id(api=api, svk=svk, item_id=item_id)
+        if not resolved:
+            return
+        _, data = resolved
+        pwd = data.get("password", "")
+        title = data.get("title", "item")
+
+        if copy_to_clipboard(pwd, clear_after_seconds=20):
+            console.print(
+                f"[bold green]✓ Password for '{title}' copied to clipboard[/bold green] [dim](auto-clears in 20s).[/dim]\n"
+            )
+        else:
+            console.print(
+                "[bold yellow]⚠️  No system clipboard tool found (install wl-copy, xclip, or xsel). "
+                "Use [bold cyan]show <#>[/bold cyan] instead.[/bold yellow]\n"
+            )
+    except httpx.HTTPStatusError as e:
+        console.print(
+            f"[bold red]Failed to fetch vault item ({e.response.status_code}): {e.response.text}[/bold red]\n"
+        )
+    except Exception as e:
+        console.print(f"[bold red]Failed to copy password: {e}[/bold red]\n")
+
+
+def _handle_vault_health(api: ApiClient, svk: bytes) -> None:
+    """Audits decrypted vault passwords in RAM for low entropy and password reuse."""
+    try:
+        with console.status("[bold green]Auditing vault password health in RAM...[/bold green]"):
+            items, failed_count = _decrypt_all_vault_items(api=api, svk=svk)
+
+        if not items:
+            console.print("[dim]Your vault is empty. Nothing to audit.[/dim]\n")
+            return
+
+        pwd_usage: Dict[str, list[str]] = {}
+        weak_items: list[tuple[str, str, float, str]] = []
+
+        for item in items:
+            title = item.get("title", "<No Title>")
+            username = item.get("username", "")
+            pwd = item.get("password", "")
+            pwd_usage.setdefault(pwd, []).append(title)
+
+            entropy_val, rating = calculate_entropy(pwd)
+            if entropy_val < 50:
+                weak_items.append((title, username, entropy_val, rating))
+
+        reused_groups = {
+            titles[0]: titles for pwd, titles in pwd_usage.items() if len(titles) > 1
+        }
+        reused_count = sum(len(titles) for titles in reused_groups.values())
+
+        summary_color = "green" if not weak_items and not reused_count else "yellow"
+        console.print(
+            Panel.fit(
+                f"[bold white]Total Items:[/bold white] {len(items)}\n"
+                f"[bold yellow]Weak Passwords (<50 bits):[/bold yellow] {len(weak_items)}\n"
+                f"[bold red]Reused Passwords:[/bold red] {reused_count} item(s) across {len(reused_groups)} group(s)"
+                + (f"\n[dim]Corrupted/Skipped: {failed_count}[/dim]" if failed_count else ""),
+                title="[bold cyan]🛡️ Vault Health Audit[/bold cyan]",
+                border_style=summary_color,
+            )
+        )
+
+        if weak_items:
+            weak_table = Table(title="⚠️ Weak Passwords", header_style="bold yellow")
+            weak_table.add_column("Title", style="bold cyan")
+            weak_table.add_column("Username", style="green")
+            weak_table.add_column("Entropy", justify="right")
+            weak_table.add_column("Rating")
+            for title, username, ent, rating in weak_items:
+                weak_table.add_row(title, username, f"{ent} bits", rating)
+            console.print(weak_table)
+
+        if reused_groups:
+            reuse_table = Table(title="🔁 Reused Passwords", header_style="bold red")
+            reuse_table.add_column("Shared Across Items", style="bold cyan")
+            reuse_table.add_column("Count", justify="right", style="red")
+            for titles in reused_groups.values():
+                reuse_table.add_row(", ".join(titles), str(len(titles)))
+            console.print(reuse_table)
+
+        console.print()
+    except httpx.HTTPStatusError as e:
+        console.print(
+            f"[bold red]Failed to audit vault ({e.response.status_code}): {e.response.text}[/bold red]\n"
+        )
+    except Exception as e:
+        console.print(f"[bold red]Vault health audit failed: {e}[/bold red]\n")
 def _handle_generate_password(api: ApiClient, svk: bytes)-> None:
     """Prompts for preferences, generates a CSPRNG secret, and optionally saves it directly to the vault."""
     gen_type = Prompt.ask(
@@ -1264,12 +1576,15 @@ def _print_help_table() -> None:
     table = Table(title="Available Interactive Commands", show_header=True)
     table.add_column("Command", style="bold cyan")
     table.add_column("Description", style="white")
-    table.add_row("list", "Fetch and decrypt all vault items")
+    table.add_row("list [--reveal]", "Fetch and decrypt vault items (passwords masked by default)")
+    table.add_row("show <# | id>", "Reveal full details and strength for a single item")
+    table.add_row("copy <# | id>", "Copy item password to clipboard (auto-clears in 20s)")
     table.add_row("add", "Prompt for credentials, encrypt locally, and store")
-    table.add_row("update [id]", "Update an existing item with fresh encryption")
-    table.add_row("search [query]", "Search vault items in memory by keyword")
-    table.add_row("delete <id>", "Delete an item permanently by its UUID")
+    table.add_row("update <# | id>", "Update an existing item with fresh encryption")
+    table.add_row("search [query] [--reveal]", "Search vault items in memory by keyword")
+    table.add_row("delete <# | id>", "Delete an item permanently by # or UUID")
     table.add_row("generate (or gen)", "Generate a CSPRNG password or Diceware passphrase")
+    table.add_row("health (or audit)", "Check for weak or reused passwords in your vault")
     table.add_row("rotate (or passwd)", "Rotate master password instantly via O(1) key re-wrapping")
     table.add_row("2fa setup", "Set up TOTP two-factor authentication")
     table.add_row("2fa disable", "Disable two-factor authentication")
