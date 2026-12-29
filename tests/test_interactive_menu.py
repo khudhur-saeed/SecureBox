@@ -266,7 +266,7 @@ def test_browse_vault_empty_search_stays_on_page_with_centered_message(monkeypat
 
     buf = io.StringIO()
     Console(file=buf, width=90).print(
-        _build_empty_search_panel(title="🔍 Search Results: 'test'", query="test")
+        _build_empty_search_panel(title="Search Results: 'test'", query="test")
     )
     rendered = buf.getvalue()
     assert "No matching passwords found for 'test'." in rendered
@@ -319,7 +319,7 @@ def test_ui_dialogs_menu_card_and_live_pipe_inputs(monkeypatch):
     c = Console(file=buf, force_terminal=True, width=95)
     c.print(
         build_menu_card_panel(
-            title="🔐 SecureBox Zero-Knowledge Vault",
+            title="SecureBox Zero-Knowledge Vault",
             header_info="Account: alice@example.com",
             options=MAIN_MENU_OPTIONS,
             selected_idx=0,
@@ -340,14 +340,14 @@ def test_ui_dialogs_menu_card_and_live_pipe_inputs(monkeypatch):
     with create_pipe_input() as pipe_in:
         with create_app_session(input=pipe_in, output=DummyOutput()):
             pipe_in.send_text("github.com\r")
-            val = interactive_text_input(label="Service / Website Title", title="➕ Add")
+            val = interactive_text_input(label="Service / Website Title", title="Add")
             assert val == "github.com"
 
     with create_pipe_input() as pipe_in:
         with create_app_session(input=pipe_in, output=DummyOutput()):
             # Type title -> Enter -> type username -> Enter -> Ctrl+G (gen pass) -> Enter -> notes -> Enter -> Enter (Save!)
             pipe_in.send_text("test.com\rtest_user\r\x07\rmy note\r\r")
-            form_data = interactive_account_form(form_title="➕ Add New Vault Account")
+            form_data = interactive_account_form(form_title="Add New Vault Account")
             assert form_data is not None
             assert form_data["title"] == "test.com"
             assert form_data["username"] == "test_user"

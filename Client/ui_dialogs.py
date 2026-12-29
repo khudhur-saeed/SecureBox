@@ -274,7 +274,7 @@ def interactive_text_input(
     rows.append(
         Window(
             FormattedTextControl(
-                lambda: [("class:error", f"⚠  {state['error']}")] if state["error"] else []
+                lambda: [("class:error", f"{state['error']}")] if state["error"] else []
             ),
             height=1,
         )
@@ -348,7 +348,7 @@ def interactive_text_input(
 
 
 def interactive_account_form(
-    form_title: str = "➕ Add New Vault Account",
+    form_title: str = "Add New Vault Account",
     initial: Optional[Dict[str, str]] = None,
     svk: Optional[bytes] = None,
 ) -> Optional[Dict[str, str]]:
@@ -441,8 +441,8 @@ def interactive_account_form(
     def _buttons_tokens() -> List[Tuple[str, str]]:
         btns = [
             (4, " ✓ Save Account ", "class:btn-save-active"),
-            (5, " 🎲 Generate (Ctrl+G) ", "class:btn-active"),
-            (6, " 👁️ Show/Hide (Ctrl+R) ", "class:btn-active"),
+            (5, " Generate (Ctrl+G) ", "class:btn-active"),
+            (6, " Show/Hide (Ctrl+R) ", "class:btn-active"),
             (7, " ✕ Cancel (Esc) ", "class:btn-cancel-active"),
         ]
         tokens: List[Tuple[str, str]] = []
@@ -477,7 +477,7 @@ def interactive_account_form(
         _field_row(3, "Notes (optional)", w_notes),
         Window(
             FormattedTextControl(
-                lambda: [("class:error", f"⚠  {state['error']}")] if state["error"] else []
+                lambda: [("class:error", f"{state['error']}")] if state["error"] else []
             ),
             height=1,
         ),
@@ -711,12 +711,12 @@ def run_menu_card(
 
 
 GENERATED_SECRET_ACTIONS: List[Tuple[str, str, str, str]] = [
-    ("copy", "📋  Copy Secret", "Copy to clipboard (auto-clears in 20s)", "c"),
-    ("save", "💾  Save to Vault", "Open account form with this secret pre-filled", "s"),
-    ("copy_and_save", "✨  Copy & Save to Vault", "Copy to clipboard and save to a new vault entry", "Enter"),
-    ("regen", "🔄  Regenerate", "Generate another secret with the same settings", "g"),
-    ("history", "🕘  Generated History", f"Browse your last {MAX_GENERATED_HISTORY} generated passwords", "h"),
-    ("done", "↩️   Done", "Return without saving to vault", "Esc"),
+    ("copy", "Copy Secret", "Copy to clipboard (auto-clears in 20s)", "c"),
+    ("save", "Save to Vault", "Open account form with this secret pre-filled", "s"),
+    ("copy_and_save", "Copy & Save to Vault", "Copy to clipboard and save to a new vault entry", "Enter"),
+    ("regen", "Regenerate", "Generate another secret with the same settings", "g"),
+    ("history", "Generated History", f"Browse your last {MAX_GENERATED_HISTORY} generated passwords", "h"),
+    ("done", "Done", "Return without saving to vault", "Esc"),
 ]
 
 
@@ -769,7 +769,7 @@ def build_generated_secret_panel(
 
     return Panel(
         Group(*parts),
-        title="[bold cyan]🎲 Generated Secret Ready[/bold cyan]",
+        title="[bold cyan]Generated Secret Ready[/bold cyan]",
         subtitle="[dim]↑/↓ Navigate · Enter Select · c Copy · s Save · g Regenerate · Esc Done[/dim]",
         border_style="cyan",
         box=box.ROUNDED,
@@ -808,7 +808,7 @@ def run_generated_secret_dialog(
         if copy_to_clipboard(state["secret"], clear_after_seconds=20):
             state["status"] = "[bold green]✓ Copied secret to clipboard (auto-clears in 20s).[/bold green]"
             return True
-        state["status"] = "[bold yellow]⚠️  No clipboard tool found (install wl-copy / xclip / xsel).[/bold yellow]"
+        state["status"] = "[bold yellow]No clipboard tool found (install wl-copy / xclip / xsel).[/bold yellow]"
         return False
 
     def _render_ansi() -> ANSI:
@@ -852,7 +852,7 @@ def run_generated_secret_dialog(
     @kb.add("g")
     def _regen_key(event: Any) -> None:
         state["secret"] = regenerate_fn()
-        state["status"] = "[bold cyan]🔄 Generated a fresh secret (saved to history).[/bold cyan]"
+        state["status"] = "[bold cyan]Generated a fresh secret (saved to history).[/bold cyan]"
 
     @kb.add("h")
     def _hist_key(event: Any) -> None:
@@ -870,7 +870,7 @@ def run_generated_secret_dialog(
             event.app.exit(result=True)
         elif act == "regen":
             state["secret"] = regenerate_fn()
-            state["status"] = "[bold cyan]🔄 Generated a fresh secret (saved to history).[/bold cyan]"
+            state["status"] = "[bold cyan]Generated a fresh secret (saved to history).[/bold cyan]"
         elif act == "history":
             event.app.exit(result="history")
         else:
@@ -918,7 +918,7 @@ def build_generated_history_table(
     caption = f"{status_msg}\n{shortcuts}" if status_msg else shortcuts
 
     table = Table(
-        title=f"🕘 Generated Password History  [dim](Last {len(entries_newest_first)} of {MAX_GENERATED_HISTORY} max)[/dim]",
+        title=f"Generated Password History  [dim](Last {len(entries_newest_first)} of {MAX_GENERATED_HISTORY} max)[/dim]",
         caption=caption,
         caption_justify="center",
         box=box.ROUNDED,
@@ -1018,7 +1018,7 @@ def run_generated_history_dialog(svk: bytes) -> Optional[str]:
         if sec and copy_to_clipboard(sec, clear_after_seconds=20):
             state["status"] = "[bold green]✓ Copied secret to clipboard (auto-clears in 20s).[/bold green]"
         else:
-            state["status"] = "[bold yellow]⚠️  No clipboard tool found (install wl-copy / xclip / xsel).[/bold yellow]"
+            state["status"] = "[bold yellow]No clipboard tool found (install wl-copy / xclip / xsel).[/bold yellow]"
 
     @kb.add("s")
     @kb.add("enter")

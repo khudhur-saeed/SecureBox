@@ -67,7 +67,7 @@ def _prompt_email(prompt_text: str = "Enter your email") -> str:
     saved_email = load_saved_email()
     val = interactive_text_input(
         label=prompt_text,
-        title="🔐 Account Email",
+        title="Account Email",
         hint="Example: you@example.com",
         default=saved_email,
         required=True,
@@ -94,7 +94,7 @@ def register(
     password = (
         interactive_text_input(
             label="Enter your master password",
-            title="🔐 Create Master Password",
+            title="Create Master Password",
             hint="Minimum 8 characters · Never leaves your device",
             password=True,
             confirm_password=True,
@@ -111,7 +111,7 @@ def register(
 
     entropy_val, rating = calculate_entropy(password)
     if not interactive_confirm(
-        title="🔐 Confirm New SecureBox Account",
+        title="Confirm New SecureBox Account",
         message=(
             f"[bold cyan]Email:[/bold cyan]            {email}\n"
             f"[bold cyan]Password Strength:[/bold cyan] {entropy_val} bits ({rating})\n\n"
@@ -195,14 +195,14 @@ def register(
             f"[bold yellow]{recovery_code}[/bold yellow]\n\n"
             "[white]Save this key in a secure offline location (e.g., printed or password safe).\n"
             "If you lose your Master Password, this is the [bold red]ONLY[/bold red] way to recover your vault data![/white]",
-            title="[bold red]⚠️ EMERGENCY RECOVERY KEY[/bold red]",
+            title="[bold red]EMERGENCY RECOVERY KEY[/bold red]",
             border_style="red",
             expand=False,
         )
 
         console.print(recovery_panel)
         rec_action = interactive_choice(
-            title="⚠️ Save Your Emergency Recovery Key",
+            title="Save Your Emergency Recovery Key",
             prompt_text="Confirm how you would like to proceed:",
             options=[
                 ("copy", "Copy Recovery Key & Finish", "Copy key to clipboard so you can paste it into a safe place"),
@@ -257,7 +257,7 @@ def login(
     password = (
         interactive_text_input(
             label="Enter your master password",
-            title="🔐 Unlock SecureBox Vault",
+            title="Unlock SecureBox Vault",
             hint=f"Signing in as {email}" if email else "Enter your master password",
             password=True,
             required=True,
@@ -313,7 +313,7 @@ def login(
             totp_code = (
                 interactive_text_input(
                     label="Enter 6-digit 2FA code",
-                    title="🔐 Two-Factor Authentication",
+                    title="Two-Factor Authentication",
                     hint="Enter the 6-digit TOTP code from your authenticator app",
                     required=True,
                 )
@@ -384,7 +384,7 @@ def recover(
     recovery_code = (
         interactive_text_input(
             label="Enter your Emergency Recovery Key",
-            title="🚨 Emergency Account Recovery",
+            title="Emergency Account Recovery",
             hint="Format: XXXX-XXXX-XXXX-...",
             required=True,
             use_typer_fallback=True,
@@ -438,7 +438,7 @@ def recover(
         new_password = (
             interactive_text_input(
                 label="Enter your NEW Master Password",
-                title="🔑 Reset Master Password",
+                title="Reset Master Password",
                 hint="Choose a strong new master password",
                 password=True,
                 confirm_password=True,
@@ -503,13 +503,13 @@ def recover(
             f"[bold yellow]{new_recovery_code}[/bold yellow]\n\n"
             "[white]Save your NEW Emergency Recovery Key securely offline.\n"
             "Your previous recovery key is now invalid.[/white]",
-            title="[bold red]⚠️ NEW EMERGENCY RECOVERY KEY[/bold red]",
+            title="[bold red]NEW EMERGENCY RECOVERY KEY[/bold red]",
             border_style="red",
             expand=False,
         )
         console.print(recovery_panel)
         rec_action = interactive_choice(
-            title="⚠️ Save Your New Emergency Recovery Key",
+            title="Save Your New Emergency Recovery Key",
             prompt_text="Confirm how you would like to proceed:",
             options=[
                 ("copy", "Copy Recovery Key & Finish", "Copy key to clipboard"),
@@ -636,7 +636,7 @@ def _interactive_vault_session(
             now = time.monotonic()
             if now - last_activity > idle_timeout_seconds:
                 console.print(
-                    "\n[bold yellow]⏱️  Session timed out due to inactivity. Locking vault and purging keys from memory.[/bold yellow]"
+                    "\n[bold yellow]Session timed out due to inactivity. Locking vault and purging keys from memory.[/bold yellow]"
                 )
                 break
             last_activity = now
@@ -784,7 +784,7 @@ def _handle_list_vault(
             index_map.clear()
 
         table = Table(
-            title="🔒 Your Decrypted Vault",
+            title="Your Decrypted Vault",
             show_lines=True,
             header_style="bold magenta",
         )
@@ -858,7 +858,7 @@ def _handle_list_vault(
 def _handle_add_vault_item(api: ApiClient, svk: bytes) -> None:
     """Opens the unified rounded account form, encrypts with AES-256-GCM, and uploads."""
     if sys.stdin.isatty():
-        payload_dict = interactive_account_form(form_title="➕ Add New Vault Account", svk=svk)
+        payload_dict = interactive_account_form(form_title="Add New Vault Account", svk=svk)
         if not payload_dict:
             console.print("[dim]Add account cancelled.[/dim]\n")
             return
@@ -870,7 +870,7 @@ def _handle_add_vault_item(api: ApiClient, svk: bytes) -> None:
             return
         username = Prompt.ask("Username / Login Email", default="").strip()
         gen_choice = interactive_choice(
-            title="🔑 Password Method",
+            title="Password Method",
             prompt_text=f"How do you want to set the password for '{title}'?",
             options=[
                 ("enter", "Enter Password Manually", "Type your own secret password"),
@@ -942,7 +942,7 @@ def _handle_update_vault_item(api: ApiClient, svk: bytes, item_id: Optional[str]
             item_id = (
                 interactive_text_input(
                     label="Enter the Item ID to update",
-                    title="✏️ Update Vault Item",
+                    title="Update Vault Item",
                     hint="Enter row # or full UUID",
                     required=True,
                 )
@@ -971,7 +971,7 @@ def _handle_update_vault_item(api: ApiClient, svk: bytes, item_id: Optional[str]
 
         if sys.stdin.isatty():
             updated_dict = interactive_account_form(
-                form_title=f"✏️ Edit Account: {current_data.get('title', 'Untitled')}",
+                form_title=f"Edit Account: {current_data.get('title', 'Untitled')}",
                 initial={
                     "title": current_data.get("title", ""),
                     "username": current_data.get("username", ""),
@@ -1028,7 +1028,7 @@ def _handle_update_vault_item(api: ApiClient, svk: bytes, item_id: Optional[str]
 def _handle_delete_vault_item(api: ApiClient, item_id: str) -> None:
     """Requests backend deletion of a vault record by UUID."""
     confirm = interactive_confirm(
-        title="🗑️ Confirm Permanent Deletion",
+        title="Confirm Permanent Deletion",
         message=(
             f"Are you sure you want to permanently delete item:\n"
             f"[bold yellow]{item_id}[/bold yellow]?\n"
@@ -1064,7 +1064,7 @@ def _handle_search_vault(
             query = (
                 interactive_text_input(
                     label="Search Keyword",
-                    title="🔍 Search Vault",
+                    title="Search Vault",
                     hint="Match against title, username, email, or notes",
                 )
                 or ""
@@ -1126,7 +1126,7 @@ def _handle_search_vault(
             index_map.clear()
 
         table = Table(
-            title=f"🔍 Search Results for '{query}' ({len(matching_rows)} found)",
+            title=f"Search Results for '{query}' ({len(matching_rows)} found)",
             show_lines=True,
             header_style="bold magenta",
         )
@@ -1168,7 +1168,7 @@ def _fetch_decrypted_item_by_id(
         item_id = (
             interactive_text_input(
                 label="Enter the # or Item ID",
-                title="🔑 Select Vault Item",
+                title="Select Vault Item",
                 hint="Enter row # from list or full UUID",
                 required=True,
             )
@@ -1210,7 +1210,7 @@ def _handle_show_vault_item(
             f"[bold white]Strength:[/bold white] {entropy_val} bits ({rating})\n"
             f"[dim]Notes:[/dim] {notes}\n"
             f"[dim]UUID:[/dim] {uid}",
-            title="[bold cyan]🔑 Vault Item Details[/bold cyan]",
+            title="[bold cyan]Vault Item Details[/bold cyan]",
             border_style="cyan",
             expand=False,
         )
@@ -1242,7 +1242,7 @@ def _handle_copy_vault_item(
             )
         else:
             console.print(
-                "[bold yellow]⚠️  No system clipboard tool found (install wl-copy, xclip, or xsel). "
+                "[bold yellow]No system clipboard tool found (install wl-copy, xclip, or xsel). "
                 "Use [bold cyan]show <#>[/bold cyan] instead.[/bold yellow]\n"
             )
     except httpx.HTTPStatusError as e:
@@ -1288,13 +1288,13 @@ def _handle_vault_health(api: ApiClient, svk: bytes) -> None:
                 f"[bold yellow]Weak Passwords (<50 bits):[/bold yellow] {len(weak_items)}\n"
                 f"[bold red]Reused Passwords:[/bold red] {reused_count} item(s) across {len(reused_groups)} group(s)"
                 + (f"\n[dim]Corrupted/Skipped: {failed_count}[/dim]" if failed_count else ""),
-                title="[bold cyan]🛡️ Vault Health Audit[/bold cyan]",
+                title="[bold cyan]Vault Health Audit[/bold cyan]",
                 border_style=summary_color,
             )
         )
 
         if weak_items:
-            weak_table = Table(title="⚠️ Weak Passwords", header_style="bold yellow")
+            weak_table = Table(title="Weak Passwords", header_style="bold yellow")
             weak_table.add_column("Title", style="bold cyan")
             weak_table.add_column("Username", style="green")
             weak_table.add_column("Entropy", justify="right")
@@ -1304,7 +1304,7 @@ def _handle_vault_health(api: ApiClient, svk: bytes) -> None:
             console.print(weak_table)
 
         if reused_groups:
-            reuse_table = Table(title="🔁 Reused Passwords", header_style="bold red")
+            reuse_table = Table(title="Reused Passwords", header_style="bold red")
             reuse_table.add_column("Shared Across Items", style="bold cyan")
             reuse_table.add_column("Count", justify="right", style="red")
             for titles in reused_groups.values():
@@ -1323,7 +1323,7 @@ def _save_secret_to_vault(api: ApiClient, svk: bytes, secret_val: str) -> None:
     default_note = f"Auto-generated on {datetime.now().strftime('%Y-%m-%d %H:%M')}"
     if sys.stdin.isatty():
         payload_dict = interactive_account_form(
-            form_title="➕ Save Generated Secret to Vault",
+            form_title="Save Generated Secret to Vault",
             initial={"password": secret_val, "notes": default_note},
             svk=svk,
         )
@@ -1380,12 +1380,12 @@ def _handle_generated_history(api: ApiClient, svk: bytes) -> None:
 def _handle_generate_password(api: ApiClient, svk: bytes) -> None:
     """Prompts for preferences, generates a CSPRNG secret, records it in the 15-item history, and optionally saves it."""
     gen_type = interactive_choice(
-        title="🎲 Secret Generator",
+        title="Secret Generator",
         prompt_text="Choose an option:",
         options=[
             ("password", "Random Password", "High-entropy character password (letters, digits, symbols)"),
             ("passphrase", "Diceware Passphrase", "Memorable multi-word passphrase"),
-            ("history", "🕘 Generated History (Last 15)", "Browse, copy, or save your last 15 generated passwords"),
+            ("history", "Generated History (Last 15)", "Browse, copy, or save your last 15 generated passwords"),
         ],
         default_value="password",
     )
@@ -1398,7 +1398,7 @@ def _handle_generate_password(api: ApiClient, svk: bytes) -> None:
     if gen_type == "password":
         length_str = interactive_text_input(
             label="Password Length",
-            title="🎲 Password Generator",
+            title="Password Generator",
             hint="Recommended: 16–32 characters",
             default="20",
         )
@@ -1418,7 +1418,7 @@ def _handle_generate_password(api: ApiClient, svk: bytes) -> None:
     else:
         words_str = interactive_text_input(
             label="Number of Words",
-            title="🎲 Passphrase Generator",
+            title="Passphrase Generator",
             hint="Recommended: 4–6 Diceware words",
             default="4",
         )
@@ -1452,7 +1452,7 @@ def _handle_rotate_password(api: ApiClient, svk: bytes)-> None:
     """
     new_password = interactive_text_input(
         label="Enter new master password",
-        title="🔑 Master Password Rotation (Zero-Knowledge O(1))",
+        title="Master Password Rotation (Zero-Knowledge O(1))",
         hint="Minimum 8 characters · Vault items remain untouched",
         password=True,
         confirm_password=True,
@@ -1552,7 +1552,7 @@ def _handle_2fa_setup(api: ApiClient) -> None:
         console.print(
             Panel(
                 qr_text,
-                title="[bold cyan]📱 Scan this QR code with your authenticator app[/bold cyan]",
+                title="[bold cyan]Scan this QR code with your authenticator app[/bold cyan]",
                 border_style="cyan",
                 expand=False,
             )
@@ -1563,7 +1563,7 @@ def _handle_2fa_setup(api: ApiClient) -> None:
             f"[bold white]OTPAuth URI:[/bold white]\n[dim]{otpauth_uri}[/dim]\n\n"
             "[white]Or manually enter the secret key above into your authenticator app\n"
             "(e.g., Google Authenticator, Bitwarden, Authy).[/white]",
-            title="[bold cyan]🔐 Manual Entry Fallback[/bold cyan]",
+            title="[bold cyan]Manual Entry Fallback[/bold cyan]",
             border_style="dim cyan",
             expand=False,
         )
@@ -1572,7 +1572,7 @@ def _handle_2fa_setup(api: ApiClient) -> None:
         code = (
             interactive_text_input(
                 label="Enter 6-digit verification code",
-                title="🔐 Activate Two-Factor Authentication",
+                title="Activate Two-Factor Authentication",
                 hint="Enter the 6-digit code shown in your authenticator app",
                 required=True,
             )
@@ -1604,7 +1604,7 @@ def _handle_2fa_disable(api: ApiClient) -> None:
         code = (
             interactive_text_input(
                 label="Enter current 6-digit 2FA code",
-                title="🔓 Disable Two-Factor Authentication",
+                title="Disable Two-Factor Authentication",
                 hint="Confirm your 6-digit TOTP code to deactivate 2FA",
                 required=True,
             )
@@ -1672,7 +1672,7 @@ def _handle_export_vault(
 
         if failed_count:
             console.print(
-                f"[bold yellow]⚠️  Warning: {failed_count} item(s) failed integrity check and will be omitted.[/bold yellow]"
+                f"[bold yellow]Warning: {failed_count} item(s) failed integrity check and will be omitted.[/bold yellow]"
             )
 
         if not items:
@@ -1688,7 +1688,7 @@ def _handle_export_vault(
                 export_format = "json"
             else:
                 export_format = interactive_choice(
-                    title="📤 Export Format",
+                    title="Export Format",
                     prompt_text="Choose the backup file format:",
                     options=[
                         ("json", "JSON Backup", "Supports Argon2id + AES-256-GCM encrypted backups"),
@@ -1698,7 +1698,7 @@ def _handle_export_vault(
                 )
         else:
             export_format = interactive_choice(
-                title="📤 Export Format",
+                title="Export Format",
                 prompt_text="Choose the backup file format:",
                 options=[
                     ("json", "JSON Backup", "Supports Argon2id + AES-256-GCM encrypted backups"),
@@ -1716,7 +1716,7 @@ def _handle_export_vault(
 
         if export_format == "json":
             mode = interactive_choice(
-                title="🔐 Export Protection",
+                title="Export Protection",
                 prompt_text="Choose how to protect your JSON backup:",
                 options=[
                     ("encrypted", "Encrypted with Passphrase", "Recommended — AES-256-GCM zero-knowledge backup"),
@@ -1732,7 +1732,7 @@ def _handle_export_vault(
         if encrypted:
             passphrase = interactive_text_input(
                 label="Enter export backup passphrase",
-                title="🔐 Encrypt Vault Backup",
+                title="Encrypt Vault Backup",
                 hint="Used to derive the AES-256-GCM backup key via Argon2id",
                 password=True,
                 confirm_password=True,
@@ -1745,7 +1745,7 @@ def _handle_export_vault(
                 return
         else:
             if not interactive_confirm(
-                title="⚠️ Plaintext Export Warning",
+                title="Plaintext Export Warning",
                 message=(
                     "[bold yellow]Plaintext export writes all passwords unencrypted to disk.[/bold yellow]\n"
                     "Anyone with access to this file will be able to read your secrets."
@@ -1763,7 +1763,7 @@ def _handle_export_vault(
             default_name = f"securebox_export_{timestamp}.{export_format}"
             entered_path = interactive_text_input(
                 label="Output file path",
-                title="📤 Save Backup File",
+                title="Save Backup File",
                 hint="Press Enter to accept the suggested filename or edit it",
                 default=default_name,
                 required=True,
@@ -1806,7 +1806,7 @@ def _handle_import_vault(
             filepath = (
                 interactive_text_input(
                     label="Enter path to import file (.json or .csv)",
-                    title="📥 Import Vault Backup",
+                    title="Import Vault Backup",
                     hint="Example: securebox_export_20261229.json or passwords.csv",
                     required=True,
                 )
@@ -1822,7 +1822,7 @@ def _handle_import_vault(
         if is_encrypted_export(filepath):
             passphrase = interactive_text_input(
                 label="Enter export backup passphrase",
-                title="🔐 Decrypt Encrypted Backup",
+                title="Decrypt Encrypted Backup",
                 hint=f"Unlocking {filepath}",
                 password=True,
                 required=True,
@@ -1838,7 +1838,7 @@ def _handle_import_vault(
             )
 
         for warning in warnings:
-            console.print(f"[yellow]⚠️  {warning}[/yellow]")
+            console.print(f"[yellow]{warning}[/yellow]")
 
         if not parsed_items:
             console.print("[yellow]No valid items found to import.[/yellow]\n")
@@ -1869,7 +1869,7 @@ def _handle_import_vault(
             return
 
         if not interactive_confirm(
-            title="📥 Confirm Vault Import",
+            title="Confirm Vault Import",
             message=(
                 f"[bold cyan]New Items to Import:[/bold cyan]  {len(to_import)}\n"
                 f"[dim]Duplicates Skipped:[/dim]   {skipped_dups}\n\n"
@@ -1940,7 +1940,7 @@ def _handle_list_files(
             index_map.clear()
 
         table = Table(
-            title="📁 Encrypted Vault Files",
+            title="Encrypted Vault Files",
             show_lines=True,
             header_style="bold magenta",
         )
@@ -1973,7 +1973,7 @@ def _handle_list_files(
                 table.add_row(
                     str(file_idx),
                     item_id,
-                    f"📄 {data.get('title', '<Untitled>')}",
+                    f"{data.get('title', '<Untitled>')}",
                     data.get("filename", "unknown"),
                     size_str,
                     data.get("notes", ""),
@@ -2000,7 +2000,7 @@ def _handle_add_file_item(
             filepath = (
                 interactive_text_input(
                     label="Path to file to encrypt",
-                    title="📤 Upload & Encrypt Secure File",
+                    title="Upload & Encrypt Secure File",
                     hint="Supports SSH keys, .env, recovery codes (up to 512 KiB)",
                     required=True,
                 )
@@ -2024,7 +2024,7 @@ def _handle_add_file_item(
 
         title = interactive_text_input(
             label="Title for this file",
-            title="📄 Secure File Metadata",
+            title="Secure File Metadata",
             default=target.name,
             required=True,
         )
@@ -2035,7 +2035,7 @@ def _handle_add_file_item(
         notes = (
             interactive_text_input(
                 label="Notes (optional)",
-                title="📄 Secure File Notes",
+                title="Secure File Notes",
                 default="",
             )
             or ""
@@ -2087,7 +2087,7 @@ def _handle_save_file_item(
         default_name = data.get("filename", "recovered_file")
         out_path_str = dest_path or interactive_text_input(
             label="Save decrypted file to",
-            title="💾 Save Decrypted File",
+            title="Save Decrypted File",
             hint="File will be saved with owner-only 0600 permissions",
             default=default_name,
             required=True,

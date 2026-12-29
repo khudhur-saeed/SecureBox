@@ -51,9 +51,9 @@ CLEAR_SEARCH_SENTINEL = "__clear_search__"
 UPLOAD_FILE_SENTINEL = "__upload_file__"
 
 FILE_ACTIONS: List[Tuple[str, str, str, str]] = [
-    ("save_disk", "💾  Decrypt & Save to Disk", "Decrypt file in RAM and write to disk (mode 0600)", "s"),
-    ("delete", "🗑️   Delete File", "Permanently remove this encrypted file from your vault", "d"),
-    (BACK_SENTINEL, "↩️   Back to Files Table", "Return to your encrypted files list", "Esc"),
+    ("save_disk", "Decrypt & Save to Disk", "Decrypt file in RAM and write to disk (mode 0600)", "s"),
+    ("delete", "Delete File", "Permanently remove this encrypted file from your vault", "d"),
+    (BACK_SENTINEL, "Back to Files Table", "Return to your encrypted files list", "Esc"),
 ]
 
 ITEM_ACTIONS: List[Tuple[str, str, str, str]] = [
@@ -321,8 +321,8 @@ def interactive_choice(
 
 NEW_ITEM_REVIEW_ACTIONS: List[Tuple[str, str, str, str]] = [
     ("save", "✓  Encrypt & Save Account", "Encrypt locally with AES-256-GCM and upload", "Enter"),
-    ("reveal", "👁️  Reveal / Hide Password", "Inspect or mask the password before saving", "r"),
-    ("regen", "🔄  Generate Fresh Password", "Roll a new 20-character CSPRNG password", "g"),
+    ("reveal", "Reveal / Hide Password", "Inspect or mask the password before saving", "r"),
+    ("regen", "Generate Fresh Password", "Roll a new 20-character CSPRNG password", "g"),
     ("cancel", "✕  Cancel & Discard", "Abort without saving anything", "Esc"),
 ]
 
@@ -370,7 +370,7 @@ def _build_new_item_review_panel(
 
     return Panel(
         Group(info, act_table),
-        title="[bold green]➕ Review & Confirm New Account[/bold green]",
+        title="[bold green]Review & Confirm New Account[/bold green]",
         subtitle="[dim]↑/↓ Navigate · Enter Select · r Reveal · g Regenerate · Esc Cancel[/dim]",
         border_style="green",
         box=box.ROUNDED,
@@ -546,7 +546,7 @@ def _build_interactive_table(
     cursor_idx: int,
     reveal_current: bool = False,
     status_msg: str = "",
-    title: str = "🔒 Your Decrypted Vault",
+    title: str = "Your Decrypted Vault",
     has_filter: bool = False,
     term_lines: int = 30,
 ) -> Table:
@@ -637,7 +637,7 @@ def _build_empty_search_panel(
 
 def _run_table_selector(
     entries: List[Dict[str, Any]],
-    title: str = "🔒 Your Decrypted Vault",
+    title: str = "Your Decrypted Vault",
     has_filter: bool = False,
     initial_index: int = 0,
     search_query: Optional[str] = None,
@@ -748,11 +748,11 @@ def _run_table_selector(
         entry = entries[state["idx"]]
         pwd = entry.get("password", "")
         if not pwd:
-            state["status"] = "[bold yellow]⚠️  This item has no password to copy.[/bold yellow]"
+            state["status"] = "[bold yellow]This item has no password to copy.[/bold yellow]"
         elif copy_to_clipboard(pwd, clear_after_seconds=20):
             state["status"] = f"[bold green]✓ Copied password for '{entry['title']}' (auto-clears in 20s)[/bold green]"
         else:
-            state["status"] = "[bold yellow]⚠️  No clipboard tool found (install wl-copy / xclip / xsel).[/bold yellow]"
+            state["status"] = "[bold yellow]No clipboard tool found (install wl-copy / xclip / xsel).[/bold yellow]"
 
     @kb.add("/")
     def _trigger_search(event: Any) -> None:
@@ -840,7 +840,7 @@ def _build_item_detail_panel(
 
     return Panel(
         Group(*parts),
-        title=f"[bold cyan]🔑 {entry.get('title', 'Account Details')}[/bold cyan]",
+        title=f"[bold cyan]{entry.get('title', 'Account Details')}[/bold cyan]",
         subtitle="[dim]↑/↓ Navigate · Enter Select · c/u/r/e/d Shortcuts · i Copy UUID · Esc Back[/dim]",
         border_style="cyan",
         box=box.ROUNDED,
@@ -863,21 +863,21 @@ def _run_item_detail_view(entry: Dict[str, Any]) -> str:
         if action_key == "copy_pwd":
             pwd = entry.get("password", "")
             if not pwd:
-                state["status"] = "[bold yellow]⚠️  No password stored on this item.[/bold yellow]"
+                state["status"] = "[bold yellow]No password stored on this item.[/bold yellow]"
             elif copy_to_clipboard(pwd, clear_after_seconds=20):
                 state["status"] = "[bold green]✓ Password copied to clipboard (auto-clears in 20s).[/bold green]"
             else:
-                state["status"] = "[bold yellow]⚠️  No clipboard tool found (install wl-copy / xclip / xsel).[/bold yellow]"
+                state["status"] = "[bold yellow]No clipboard tool found (install wl-copy / xclip / xsel).[/bold yellow]"
             return None
 
         if action_key == "copy_user":
             user = entry.get("username", "")
             if not user:
-                state["status"] = "[bold yellow]⚠️  No username/email stored on this item.[/bold yellow]"
+                state["status"] = "[bold yellow]No username/email stored on this item.[/bold yellow]"
             elif copy_to_clipboard(user, clear_after_seconds=0):
                 state["status"] = f"[bold green]✓ Copied '{user}' to clipboard.[/bold green]"
             else:
-                state["status"] = "[bold yellow]⚠️  No clipboard tool found (install wl-copy / xclip / xsel).[/bold yellow]"
+                state["status"] = "[bold yellow]No clipboard tool found (install wl-copy / xclip / xsel).[/bold yellow]"
             return None
 
         if action_key == "copy_uuid":
@@ -885,7 +885,7 @@ def _run_item_detail_view(entry: Dict[str, Any]) -> str:
             if uid and copy_to_clipboard(uid, clear_after_seconds=0):
                 state["status"] = "[bold green]✓ Copied Item UUID to clipboard.[/bold green]"
             else:
-                state["status"] = "[bold yellow]⚠️  Could not copy UUID to clipboard.[/bold yellow]"
+                state["status"] = "[bold yellow]Could not copy UUID to clipboard.[/bold yellow]"
             return None
 
         if action_key == "toggle_reveal":
@@ -1024,9 +1024,9 @@ def _browse_vault_flow(
             entries = list(all_entries)
 
         table_title = (
-            f"🔍 Search Results: '{current_query.strip()}'"  # type: ignore[union-attr]
+            f"Search Results: '{current_query.strip()}'"  # type: ignore[union-attr]
             if has_filter
-            else "🔒 Your Decrypted Vault"
+            else "Your Decrypted Vault"
         )
 
         selected, cursor_idx = _run_table_selector(
@@ -1040,7 +1040,7 @@ def _browse_vault_flow(
         if selected == SEARCH_SENTINEL:
             new_q = interactive_text_input(
                 label="Search Keyword",
-                title="🔍 Filter Vault Table",
+                title="Filter Vault Table",
                 hint="Filter by title, username, email, or notes (leave empty to show all)",
                 default=current_query or "",
             )
@@ -1070,7 +1070,7 @@ def _browse_vault_flow(
 def _build_files_table(
     files: List[Dict[str, Any]],
     cursor_idx: int,
-    title: str = "📁 Encrypted Vault Files",
+    title: str = "Encrypted Vault Files",
     has_filter: bool = False,
     term_lines: int = 30,
 ) -> Table:
@@ -1114,7 +1114,7 @@ def _build_files_table(
         notes_line = " ".join((entry.get("notes") or "").splitlines())
         table.add_row(
             num_cell,
-            f"📄 {entry.get('title', '<Untitled>')}",
+            f"{entry.get('title', '<Untitled>')}",
             entry.get("filename", "unknown"),
             _format_file_size(int(entry.get("size_bytes", 0))),
             notes_line,
@@ -1126,7 +1126,7 @@ def _build_files_table(
 
 def _run_files_table_selector(
     files: List[Dict[str, Any]],
-    title: str = "📁 Encrypted Vault Files",
+    title: str = "Encrypted Vault Files",
     has_filter: bool = False,
     initial_index: int = 0,
     search_query: Optional[str] = None,
@@ -1252,7 +1252,7 @@ def _build_file_detail_panel(entry: Dict[str, Any], action_idx: int = 0) -> Pane
 
     return Panel(
         Group(info, act_table),
-        title=f"[bold cyan]📄 {entry.get('title', 'Encrypted File')}[/bold cyan]",
+        title=f"[bold cyan]{entry.get('title', 'Encrypted File')}[/bold cyan]",
         subtitle="[dim]↑/↓ Navigate · Enter Select · s Save to Disk · d Delete · Esc Back[/dim]",
         border_style="cyan",
         box=box.ROUNDED,
@@ -1333,11 +1333,11 @@ def _browse_files_flow(api: ApiClient, svk: bytes, console: Console) -> None:
     while True:
         if not all_files:
             empty_choice = run_menu_card(
-                title="📁 Encrypted Vault Files",
+                title="Encrypted Vault Files",
                 header_info="[dim]You have no encrypted files stored yet (supports SSH keys, .env, certificates up to 512 KiB).[/dim]",
                 options=[
-                    ("upload", "📤  Upload & Encrypt a File", "Encrypt a local file with your SVK and store it"),
-                    (BACK_SENTINEL, "↩️   Back to Main Menu", "Return to Main Menu"),
+                    ("upload", "Upload & Encrypt a File", "Encrypt a local file with your SVK and store it"),
+                    (BACK_SENTINEL, "Back to Main Menu", "Return to Main Menu"),
                 ],
                 allow_esc=True,
                 esc_value=BACK_SENTINEL,
@@ -1361,9 +1361,9 @@ def _browse_files_flow(api: ApiClient, svk: bytes, console: Console) -> None:
             files = list(all_files)
 
         tbl_title = (
-            f"🔍 Encrypted Files Matching '{current_query.strip()}'"  # type: ignore[union-attr]
+            f"Encrypted Files Matching '{current_query.strip()}'"  # type: ignore[union-attr]
             if has_filter
-            else "📁 Encrypted Vault Files"
+            else "Encrypted Vault Files"
         )
         selected, cursor_idx = _run_files_table_selector(
             files=files,
@@ -1382,7 +1382,7 @@ def _browse_files_flow(api: ApiClient, svk: bytes, console: Console) -> None:
         if selected == SEARCH_SENTINEL:
             new_q = interactive_text_input(
                 label="Search Encrypted Files",
-                title="🔍 Filter Encrypted Files",
+                title="Filter Encrypted Files",
                 hint="Match by title, filename, or notes (leave empty to show all)",
                 default=current_query or "",
             )
@@ -1414,11 +1414,11 @@ def _portability_submenu(api: ApiClient, svk: bytes, console: Console) -> None:
     from Client.main import _handle_export_vault, _handle_import_vault
 
     choice = run_menu_card(
-        title="📦 Import / Export Vault Backup",
+        title="Import / Export Vault Backup",
         options=[
-            ("export", "📤  Export Vault", "Encrypted JSON (Argon2id + AES-256-GCM), Plaintext JSON, or CSV"),
-            ("import", "📥  Import Vault", "Restore credentials from a JSON or CSV backup file"),
-            (BACK_SENTINEL, "↩️   Back to Main Menu", "Return without importing or exporting"),
+            ("export", "Export Vault", "Encrypted JSON (Argon2id + AES-256-GCM), Plaintext JSON, or CSV"),
+            ("import", "Import Vault", "Restore credentials from a JSON or CSV backup file"),
+            (BACK_SENTINEL, "Back to Main Menu", "Return without importing or exporting"),
         ],
         allow_esc=True,
         esc_value=BACK_SENTINEL,
@@ -1439,12 +1439,12 @@ def _security_submenu(api: ApiClient, svk: bytes, console: Console) -> None:
     )
 
     choice = run_menu_card(
-        title="⚙️ Security & Account Settings",
+        title="Security & Account Settings",
         options=[
-            ("rotate", "🔑  Rotate Master Password", "Re-wrap SVK with a new master password in O(1) time"),
-            ("2fa_setup", "🔐  Setup 2FA (TOTP)", "Generate authenticator QR code and enable 2FA"),
-            ("2fa_disable", "🔓  Disable 2FA", "Turn off two-factor authentication"),
-            (BACK_SENTINEL, "↩️   Back to Main Menu", "Return to Main Menu"),
+            ("rotate", "Rotate Master Password", "Re-wrap SVK with a new master password in O(1) time"),
+            ("2fa_setup", "Setup 2FA (TOTP)", "Generate authenticator QR code and enable 2FA"),
+            ("2fa_disable", "Disable 2FA", "Turn off two-factor authentication"),
+            (BACK_SENTINEL, "Back to Main Menu", "Return to Main Menu"),
         ],
         allow_esc=True,
         esc_value=BACK_SENTINEL,
@@ -1459,16 +1459,16 @@ def _security_submenu(api: ApiClient, svk: bytes, console: Console) -> None:
 
 
 MAIN_MENU_OPTIONS: List[Tuple[str, str, str]] = [
-    ("browse", "🔑  Browse Passwords", "Navigate your login accounts directly inside the Rich table"),
-    ("search", "🔍  Search Passwords", "Filter login accounts by title, username, email, or notes"),
-    ("add", "➕  Add New Account", "Open the account form to encrypt & store a new login"),
-    ("files", "📁  Encrypted Files", "Dedicated vault section for SSH keys, .env, and secure files"),
-    ("generate", "🎲  Password Generator", "Generate secrets or view your last 15 generated passwords"),
-    ("health", "🛡️   Vault Health Audit", "Scan login passwords in RAM for weak or reused secrets"),
-    ("portability", "📦  Import / Export", "Create or restore encrypted JSON and CSV backups"),
-    ("security", "⚙️   Security Settings", "Rotate master password (O(1)) or configure 2FA"),
-    ("classic", "💻  Typed Command Mode", "Switch to the traditional CLI prompt"),
-    ("exit", "🔒  Lock Vault & Exit", "Purge encryption keys from RAM and quit"),
+    ("browse", "Browse Passwords", "Navigate your login accounts directly inside the Rich table"),
+    ("search", "Search Passwords", "Filter login accounts by title, username, email, or notes"),
+    ("add", "Add New Account", "Open the account form to encrypt & store a new login"),
+    ("files", "Encrypted Files", "Dedicated vault section for SSH keys, .env, and secure files"),
+    ("generate", "Password Generator", "Generate secrets or view your last 15 generated passwords"),
+    ("health", "Vault Health Audit", "Scan login passwords in RAM for weak or reused secrets"),
+    ("portability", "Import / Export", "Create or restore encrypted JSON and CSV backups"),
+    ("security", "Security Settings", "Rotate master password (O(1)) or configure 2FA"),
+    ("classic", "Typed Command Mode", "Switch to the traditional CLI prompt"),
+    ("exit", "Lock Vault & Exit", "Purge encryption keys from RAM and quit"),
 ]
 
 
@@ -1493,7 +1493,7 @@ def run_interactive_menu(
 
     while True:
         choice = run_menu_card(
-            title="🔐 SecureBox Zero-Knowledge Vault",
+            title="SecureBox Zero-Knowledge Vault",
             header_info=(
                 f"[bold green]Account:[/bold green] {user_email}   [dim]·[/dim]   "
                 f"[bold cyan]SVK:[/bold cyan] Unlocked in RAM   [dim]·[/dim]   "
@@ -1524,7 +1524,7 @@ def run_interactive_menu(
         elif choice == "search":
             query = interactive_text_input(
                 label="Search Keyword",
-                title="🔍 Search Vault",
+                title="Search Vault",
                 hint="Enter service title, username, email, or notes",
             )
             if query is not None and query.strip():
