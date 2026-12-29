@@ -31,6 +31,13 @@ from Client.crypto import (
     compute_svk_commitment,
 )
 from Client.generator import generate_passphrase, generate_password, calculate_entropy
+from Client.interactive_menu import (
+    interactive_account_form,
+    interactive_choice,
+    interactive_confirm,
+    interactive_text_input,
+    review_new_vault_item,
+)
 from Client.portability import (
     export_to_csv,
     export_to_json,
@@ -53,11 +60,17 @@ console = Console()
 
 
 def _prompt_email(prompt_text: str = "Enter your email") -> str:
-    """Prompts for an email address, defaulting to the last-saved email if present."""
+    """Prompts for an email address in a rounded card, defaulting to saved email if present."""
     saved_email = load_saved_email()
-    if saved_email:
-        return typer.prompt(prompt_text, default=saved_email).strip().lower()
-    return typer.prompt(prompt_text).strip().lower()
+    val = interactive_text_input(
+        label=prompt_text,
+        title="🔐 Account Email",
+        hint="Example: you@example.com",
+        default=saved_email,
+        required=True,
+        use_typer_fallback=True,
+    )
+    return (val or "").strip().lower()
 
 
 @app.command()
@@ -75,15 +88,38 @@ def register(
     )
 
     email = _prompt_email("Enter your email")
-    password = typer.prompt(
-        "Enter your master password",
-        hide_input=True,
-        confirmation_prompt=True,
+    password = (
+        interactive_text_input(
+            label="Enter your master password",
+            title="🔐 Create Master Password",
+            hint="Minimum 8 characters · Never leaves your device",
+            password=True,
+            confirm_password=True,
+            show_strength=True,
+            required=True,
+            use_typer_fallback=True,
+        )
+        or ""
     )
 
     if not email or not password:
         console.print("[bold red]Error: Email and password cannot be empty.[/bold red]")
         raise typer.Exit(code=1)
+
+    entropy_val, rating = calculate_entropy(password)
+    if not interactive_confirm(
+        title="🔐 Confirm New SecureBox Account",
+        message=(
+            f"[bold cyan]Email:[/bold cyan]            {email}\n"
+            f"[bold cyan]Password Strength:[/bold cyan] {entropy_val} bits ({rating})\n\n"
+            "[dim]Your master password never leaves this device.[/dim]"
+        ),
+        confirm_label="Create SecureBox Account",
+        cancel_label="Cancel Registration",
+        default=True,
+    ):
+        console.print("[yellow]Registration cancelled.[/yellow]")
+        raise typer.Exit(code=0)
 
     api = ApiClient(base_url=server_url)
 
@@ -162,7 +198,18 @@ def register(
         )
 
         console.print(recovery_panel)
-        Prompt.ask("\n[bold cyan]Press Enter once you have securely saved your recovery key[/bold cyan]")
+        rec_action = interactive_choice(
+            title="⚠️ Save Your Emergency Recovery Key",
+            prompt_text="Confirm how you would like to proceed:",
+            options=[
+                ("copy", "Copy Recovery Key & Finish", "Copy key to clipboard so you can paste it into a safe place"),
+                ("done", "I Saved It Offline — Finish", "Continue without copying to clipboard"),
+            ],
+            default_value="done",
+        )
+        if rec_action == "copy":
+            if copy_to_clipboard(recovery_code, clear_after_seconds=0):
+                console.print("[bold green]✓ Emergency Recovery Key copied to clipboard.[/bold green]")
 
         console.print(
             "[dim]You can now run [bold cyan]python -m Client.main login[/bold cyan] to access your vault.[/dim]"
@@ -191,6 +238,9 @@ def login(
     server_url: str = typer.Option(
         "http://127.0.0.1:8000", "--url", "-u", help="Backend API base URL"
     ),
+    classic: bool = typer.Option(
+        False, "--classic", help="Use classic typed command shell instead of arrow-key menu"
+    ),
 ):
     """Authenticates the user and opens an interactive, zero-knowledge vault session."""
     console.print(
@@ -201,7 +251,20 @@ def login(
     )
 
     email = _prompt_email("Enter your email")
-    password = typer.prompt("Enter your master password", hide_input=True)
+    password = (
+        interactive_text_input(
+            label="Enter your master password",
+            title="🔐 Unlock SecureBox Vault",
+            hint=f"Signing in as {email}" if email else "Enter your master password",
+            password=True,
+            required=True,
+            use_typer_fallback=True,
+        )
+        or ""
+    )
+    if not email or not password:
+        console.print("[yellow]Login cancelled.[/yellow]")
+        raise typer.Exit(code=0)
 
     api = ApiClient(base_url=server_url)
 
@@ -244,10 +307,15 @@ def login(
 
         # Step 3b: Two-Factor Authentication handshake (Phase 2)
         if login_data.get("requires_2fa"):
-            console.print(
-                "\n[bold yellow]🔐 Two-factor authentication is required for this account.[/bold yellow]"
-            )
-            totp_code = Prompt.ask("[bold cyan]Enter 6-digit 2FA code[/bold cyan]").strip()
+            totp_code = (
+                interactive_text_input(
+                    label="Enter 6-digit 2FA code",
+                    title="🔐 Two-Factor Authentication",
+                    hint="Enter the 6-digit TOTP code from your authenticator app",
+                    required=True,
+                )
+                or ""
+            ).strip()
             if not totp_code or len(totp_code) != 6:
                 console.print("[bold red]Error: A 6-digit code is required.[/bold red]")
                 raise typer.Exit(code=1)
@@ -271,8 +339,17 @@ def login(
         )
         save_email(email)
 
-        # Start interactive vault session loop
-        _interactive_vault_session(api=api, svk=svk, user_email=email)
+        if not classic and sys.stdin.isatty():
+            from Client.interactive_menu import run_interactive_menu
+
+            next_mode = run_interactive_menu(
+                api=api, svk=svk, user_email=email, console=console
+            )
+            if next_mode == "classic":
+                _interactive_vault_session(api=api, svk=svk, user_email=email)
+        else:
+            # Start interactive typed vault session loop
+            _interactive_vault_session(api=api, svk=svk, user_email=email)
 
     except httpx.HTTPStatusError as e:
         try:
@@ -301,7 +378,16 @@ def recover(
     )
 
     email = _prompt_email("Enter your registered email")
-    recovery_code = typer.prompt("Enter your Emergency Recovery Key").strip()
+    recovery_code = (
+        interactive_text_input(
+            label="Enter your Emergency Recovery Key",
+            title="🚨 Emergency Account Recovery",
+            hint="Format: XXXX-XXXX-XXXX-...",
+            required=True,
+            use_typer_fallback=True,
+        )
+        or ""
+    ).strip()
 
     if not email or not recovery_code:
         console.print("[bold red]Error: Email and recovery code are required.[/bold red]")
@@ -346,11 +432,22 @@ def recover(
         console.print("\n[bold green]✓ Identity verified! Vault key successfully recovered in memory.[/bold green]\n")
 
         # 3. Prompt for new Master Password
-        new_password = typer.prompt(
-            "Enter your NEW Master Password",
-            hide_input=True,
-            confirmation_prompt=True,
+        new_password = (
+            interactive_text_input(
+                label="Enter your NEW Master Password",
+                title="🔑 Reset Master Password",
+                hint="Choose a strong new master password",
+                password=True,
+                confirm_password=True,
+                show_strength=True,
+                required=True,
+                use_typer_fallback=True,
+            )
+            or ""
         )
+        if not new_password:
+            console.print("[yellow]Recovery cancelled.[/yellow]")
+            raise typer.Exit(code=0)
 
         with console.status("[bold green]Deriving new keys and rotating credentials...[/bold green]"):
             new_salt = os.urandom(16)
@@ -408,7 +505,17 @@ def recover(
             expand=False,
         )
         console.print(recovery_panel)
-        Prompt.ask("\n[bold cyan]Press Enter once you have securely saved your new recovery key[/bold cyan]")
+        rec_action = interactive_choice(
+            title="⚠️ Save Your New Emergency Recovery Key",
+            prompt_text="Confirm how you would like to proceed:",
+            options=[
+                ("copy", "Copy Recovery Key & Finish", "Copy key to clipboard"),
+                ("done", "I Saved It Offline — Finish", "Continue without copying"),
+            ],
+            default_value="done",
+        )
+        if rec_action == "copy" and copy_to_clipboard(new_recovery_code, clear_after_seconds=0):
+            console.print("[bold green]✓ New Emergency Recovery Key copied to clipboard.[/bold green]")
 
     except httpx.HTTPStatusError as e:
         try:
@@ -445,6 +552,7 @@ SHELL_COMMANDS = [
     "2fa setup",
     "2fa disable",
     "help",
+    "menu",
     "exit",
 ]
 
@@ -539,6 +647,15 @@ def _interactive_vault_session(
 
             elif cmd_lower == "help":
                 _print_help_table()
+
+            elif cmd_lower == "menu":
+                from Client.interactive_menu import run_interactive_menu
+
+                next_mode = run_interactive_menu(
+                    api=api, svk=svk, user_email=user_email, console=console
+                )
+                if next_mode != "classic":
+                    break
 
             elif cmd_lower == "list" or cmd_lower.startswith("list "):
                 reveal = "--reveal" in cmd_lower.split() or "-r" in cmd_lower.split()
@@ -703,35 +820,50 @@ def _handle_list_vault(
 
 
 def _handle_add_vault_item(api: ApiClient, svk: bytes) -> None:
-    """Prompts for credentials, encrypts them locally with AES-256-GCM, and uploads to the server."""
-    title = Prompt.ask("Enter service / website title (e.g. GitHub)").strip()
-    username = Prompt.ask("Enter username / login email").strip()
-
-    gen_choice = Prompt.ask(
-        "Password option",
-        choices=["enter", "generate"],
-        default="enter"
-    )
-
-    if gen_choice == "generate":
-        password = generate_password(length=20)
-        entropy_val, rating = calculate_entropy(password)
-        console.print(f"[bold green]Generated Password:[/bold green] [bold cyan]{password}[/bold cyan] ({entropy_val} bits - {rating})")
+    """Opens the unified rounded account form, encrypts with AES-256-GCM, and uploads."""
+    if sys.stdin.isatty():
+        payload_dict = interactive_account_form(form_title="➕ Add New Vault Account")
+        if not payload_dict:
+            console.print("[dim]Add account cancelled.[/dim]\n")
+            return
+        title = payload_dict["title"]
     else:
-        password = Prompt.ask("Enter secret password", password=True)
+        title = Prompt.ask("Service / Website Title (e.g. GitHub)").strip()
+        if not title:
+            console.print("[bold red]Error: Service title is required.[/bold red]\n")
+            return
+        username = Prompt.ask("Username / Login Email", default="").strip()
+        gen_choice = interactive_choice(
+            title="🔑 Password Method",
+            prompt_text=f"How do you want to set the password for '{title}'?",
+            options=[
+                ("enter", "Enter Password Manually", "Type your own secret password"),
+                ("generate", "Generate Strong Password", "Auto-generate a 20-character CSPRNG password"),
+                ("passphrase", "Generate Passphrase", "Auto-generate a 4-word Diceware passphrase"),
+            ],
+            default_value="enter",
+        )
+        if gen_choice is None:
+            return
+        if gen_choice == "generate":
+            password = generate_password(length=20)
+        elif gen_choice == "passphrase":
+            password = generate_passphrase(num_words=4)
+        else:
+            password = Prompt.ask("Enter secret password", password=True)
+        if not password:
+            console.print("[bold red]Error: Password cannot be empty.[/bold red]\n")
+            return
+        notes = Prompt.ask("Notes (optional)", default="").strip()
+        payload_dict = {
+            "title": title,
+            "username": username,
+            "password": password,
+            "notes": notes,
+        }
+        if not review_new_vault_item(payload_dict, initial_reveal=(gen_choice != "enter")):
+            return
 
-    notes = Prompt.ask("Enter notes (optional)", default="").strip()
-
-    if not title or not password:
-        console.print("[bold red]Error: Title and password are required.[/bold red]")
-        return
-
-    payload_dict = {
-        "title": title,
-        "username": username,
-        "password": password,
-        "notes": notes,
-    }
     plaintext_str = json.dumps(payload_dict)
     item_id = str(uuid.uuid4())
 
@@ -769,7 +901,17 @@ def _handle_update_vault_item(api: ApiClient, svk: bytes, item_id: Optional[str]
             return
 
         if not item_id:
-            item_id = Prompt.ask("Enter the Item ID to update").strip()
+            item_id = (
+                interactive_text_input(
+                    label="Enter the Item ID to update",
+                    title="✏️ Update Vault Item",
+                    hint="Enter row # or full UUID",
+                    required=True,
+                )
+                or ""
+            ).strip()
+            if not item_id:
+                return
 
         target_item = next((it for it in raw_items if it["id"] == item_id), None)
         if not target_item:
@@ -789,24 +931,36 @@ def _handle_update_vault_item(api: ApiClient, svk: bytes, item_id: Optional[str]
             console.print(f"[bold red]Decryption failed: {e}[/bold red]\n")
             return
 
-        console.print(f"\n[bold yellow]Editing secret for: {current_data.get('title', 'Untitled')}[/bold yellow]")
-        console.print("[dim](Press Enter on any field to keep the current value)[/dim]\n")
+        if sys.stdin.isatty():
+            updated_dict = interactive_account_form(
+                form_title=f"✏️ Edit Account: {current_data.get('title', 'Untitled')}",
+                initial={
+                    "title": current_data.get("title", ""),
+                    "username": current_data.get("username", ""),
+                    "password": current_data.get("password", ""),
+                    "notes": current_data.get("notes", ""),
+                },
+            )
+            if not updated_dict:
+                console.print("[dim]Edit cancelled.[/dim]\n")
+                return
+            new_title = updated_dict["title"]
+        else:
+            new_title = Prompt.ask("Title", default=current_data.get("title", ""))
+            new_username = Prompt.ask("Username / Email", default=current_data.get("username", ""))
+            new_password = Prompt.ask("Password", default=current_data.get("password", ""), password=True)
+            new_notes = Prompt.ask("Notes", default=current_data.get("notes", ""))
 
-        new_title = Prompt.ask("Title", default=current_data.get("title", ""))
-        new_username = Prompt.ask("Username / Email", default=current_data.get("username", ""))
-        new_password = Prompt.ask("Password", default=current_data.get("password", ""), password=True)
-        new_notes = Prompt.ask("Notes", default=current_data.get("notes", ""))
+            if not new_title or not new_password:
+                console.print("[bold red]Error: Title and password cannot be empty.[/bold red]\n")
+                return
 
-        if not new_title or not new_password:
-            console.print("[bold red]Error: Title and password cannot be empty.[/bold red]\n")
-            return
-
-        updated_dict = {
-            "title": new_title,
-            "username": new_username,
-            "password": new_password,
-            "notes": new_notes,
-        }
+            updated_dict = {
+                "title": new_title,
+                "username": new_username,
+                "password": new_password,
+                "notes": new_notes,
+            }
         updated_plaintext_str = json.dumps(updated_dict)
 
         # Fresh Nonce generation is handled inside encrypt_vault_item
@@ -834,7 +988,18 @@ def _handle_update_vault_item(api: ApiClient, svk: bytes, item_id: Optional[str]
 
 def _handle_delete_vault_item(api: ApiClient, item_id: str) -> None:
     """Requests backend deletion of a vault record by UUID."""
-    confirm = typer.confirm(f"Are you sure you want to permanently delete item {item_id}?")
+    confirm = interactive_confirm(
+        title="🗑️ Confirm Permanent Deletion",
+        message=(
+            f"Are you sure you want to permanently delete item:\n"
+            f"[bold yellow]{item_id}[/bold yellow]?\n"
+            "[dim]This action cannot be undone.[/dim]"
+        ),
+        confirm_label="Delete Permanently",
+        cancel_label="Keep Item",
+        default=False,
+        danger=True,
+    )
     if not confirm:
         console.print("[dim]Deletion cancelled.[/dim]")
         return
@@ -857,7 +1022,14 @@ def _handle_search_vault(
     """Fetches encrypted items, decrypts them in RAM, and filters matches locally."""
     try:
         if not query:
-            query = Prompt.ask("[bold cyan]Enter search term (title, username, or notes)[/bold cyan]").strip()
+            query = (
+                interactive_text_input(
+                    label="Search Keyword",
+                    title="🔍 Search Vault",
+                    hint="Match against title, username, email, or notes",
+                )
+                or ""
+            ).strip()
 
         if not query:
             console.print("[yellow]Search cancelled (empty query).[/yellow]\n")
@@ -952,7 +1124,15 @@ def _fetch_decrypted_item_by_id(
         return None
 
     if not item_id:
-        item_id = Prompt.ask("Enter the # or Item ID").strip()
+        item_id = (
+            interactive_text_input(
+                label="Enter the # or Item ID",
+                title="🔑 Select Vault Item",
+                hint="Enter row # from list or full UUID",
+                required=True,
+            )
+            or ""
+        ).strip()
 
     target_item = next((it for it in raw_items if str(it["id"]) == item_id), None)
     if not target_item:
@@ -1099,13 +1279,26 @@ def _handle_vault_health(api: ApiClient, svk: bytes) -> None:
         console.print(f"[bold red]Vault health audit failed: {e}[/bold red]\n")
 def _handle_generate_password(api: ApiClient, svk: bytes)-> None:
     """Prompts for preferences, generates a CSPRNG secret, and optionally saves it directly to the vault."""
-    gen_type = Prompt.ask(
-        "[bold cyan]Select type[/bold cyan]",
-        choices=["password", "passphrase"],
-        default="password",
+    gen_type = interactive_choice(
+        title="🎲 Secret Generator",
+        prompt_text="Choose the type of secret to generate:",
+        options=[
+            ("password", "Random Password", "High-entropy character password (letters, digits, symbols)"),
+            ("passphrase", "Diceware Passphrase", "Memorable multi-word passphrase"),
+        ],
+        default_value="password",
     )
+    if gen_type is None:
+        return
     if gen_type == "password":
-        length_str = Prompt.ask("[bold cyan]Enter password length[/bold cyan]", default="20")
+        length_str = interactive_text_input(
+            label="Password Length",
+            title="🎲 Password Generator",
+            hint="Recommended: 16–32 characters",
+            default="20",
+        )
+        if length_str is None:
+            return
         try:
             length = int(length_str)
         except ValueError:
@@ -1114,7 +1307,14 @@ def _handle_generate_password(api: ApiClient, svk: bytes)-> None:
         secret_val = generate_password(length=length)
       
     else:
-        words_str = Prompt.ask("[bold cyan]Enter number of words[/bold cyan]", default="4")
+        words_str = interactive_text_input(
+            label="Number of Words",
+            title="🎲 Passphrase Generator",
+            hint="Recommended: 4–6 Diceware words",
+            default="4",
+        )
+        if words_str is None:
+            return
         try:
             num_words = int(words_str)
         except ValueError:
@@ -1124,30 +1324,43 @@ def _handle_generate_password(api: ApiClient, svk: bytes)-> None:
 
     entropy_val, rating = calculate_entropy(secret_val)
 
-    console.print(
-        f"\n[bold green]Generated Secret:[/bold green] [bold white on blue] {secret_val} [/bold white on blue]"
+    save_confirm = interactive_confirm(
+        title="🎲 Generated Secret Ready",
+        message=(
+            f"[bold green]Secret:[/bold green]   [bold white on blue] {secret_val} [/bold white on blue]\n"
+            f"[bold cyan]Strength:[/bold cyan] {entropy_val} bits ({rating})\n\n"
+            "Would you like to save this generated secret to a new vault entry?"
+        ),
+        confirm_label="Save to Vault",
+        cancel_label="Done (Don't Save)",
+        default=False,
     )
-    console.print(f"Entropy: [bold]{entropy_val} bits[/bold] | Strength: {rating}\n")
-
-    save_confirm = typer.confirm("Do you want to save this generated secret to your vault now?", default=False)
     if not save_confirm:
         return
 
-    title = Prompt.ask("Enter service / website title (e.g. GitHub)").strip()
-    username = Prompt.ask("Enter username / login email").strip()
     default_note = f"Auto-generated on {datetime.now().strftime('%Y-%m-%d %H:%M')}"
-    notes = Prompt.ask("Enter notes (optional)", default=default_note).strip()
-
-    if not title:
-        console.print("[bold red]Error: Service title is required to save.[/bold red]\n")
-        return
-
-    payload_dict = {
-        "title": title,
-        "username": username,
-        "password": secret_val,
-        "notes": notes,
-    }
+    if sys.stdin.isatty():
+        payload_dict = interactive_account_form(
+            form_title="➕ Save Generated Secret to Vault",
+            initial={"password": secret_val, "notes": default_note},
+        )
+        if not payload_dict:
+            console.print("[dim]Save cancelled.[/dim]\n")
+            return
+        title = payload_dict["title"]
+    else:
+        title = Prompt.ask("Enter service / website title (e.g. GitHub)").strip()
+        username = Prompt.ask("Enter username / login email").strip()
+        notes = Prompt.ask("Enter notes (optional)", default=default_note).strip()
+        if not title:
+            console.print("[bold red]Error: Service title is required to save.[/bold red]\n")
+            return
+        payload_dict = {
+            "title": title,
+            "username": username,
+            "password": secret_val,
+            "notes": notes,
+        }
     plaintext_str = json.dumps(payload_dict)
     item_id = str(uuid.uuid4())
 
@@ -1177,25 +1390,17 @@ def _handle_rotate_password(api: ApiClient, svk: bytes)-> None:
     """Interactively prompts for a new master password, derives new keys,
     re-wraps the in-memory SVK, and updates the backend in O(1) time.
     """
-    console.print(
-        Panel.fit(
-            "[bold yellow]Master Password Rotation (Zero-Knowledge O(1))[/bold yellow]\n"
-            "[dim]Your vault items will remain untouched and securely encrypted.[/dim]",
-            border_style="yellow",
-        )
-    )
-    new_password = Prompt.ask(
-        "[bold cyan]Enter new master password[/bold cyan]",
+    new_password = interactive_text_input(
+        label="Enter new master password",
+        title="🔑 Master Password Rotation (Zero-Knowledge O(1))",
+        hint="Minimum 8 characters · Vault items remain untouched",
         password=True,
+        confirm_password=True,
+        show_strength=True,
+        required=True,
     )
-    confirm_password = Prompt.ask(
-        "[bold cyan]Confirm new master password[/bold cyan]",
-        password=True,
-    )
-    if new_password != confirm_password:
-        console.print(
-            "[bold red]❌ Error: Passwords do not match. Rotation aborted.[/bold red]"
-        )
+    if not new_password:
+        console.print("[dim]Rotation cancelled.[/dim]\n")
         return
     if len(new_password) < 8:
         console.print(
@@ -1304,8 +1509,14 @@ def _handle_2fa_setup(api: ApiClient) -> None:
         )
         console.print(setup_panel)
 
-        code = Prompt.ask(
-            "\n[bold cyan]Enter the 6-digit code from your authenticator app to verify[/bold cyan]"
+        code = (
+            interactive_text_input(
+                label="Enter 6-digit verification code",
+                title="🔐 Activate Two-Factor Authentication",
+                hint="Enter the 6-digit code shown in your authenticator app",
+                required=True,
+            )
+            or ""
         ).strip()
 
         if not code or len(code) != 6:
@@ -1330,8 +1541,14 @@ def _handle_2fa_setup(api: ApiClient) -> None:
 def _handle_2fa_disable(api: ApiClient) -> None:
     """Prompts for a TOTP code and disables 2FA on the account."""
     try:
-        code = Prompt.ask(
-            "[bold cyan]Enter your current 6-digit 2FA code to disable[/bold cyan]"
+        code = (
+            interactive_text_input(
+                label="Enter current 6-digit 2FA code",
+                title="🔓 Disable Two-Factor Authentication",
+                hint="Confirm your 6-digit TOTP code to deactivate 2FA",
+                required=True,
+            )
+            or ""
         ).strip()
 
         if not code or len(code) != 6:
@@ -1408,46 +1625,91 @@ def _handle_export_vault(
             elif lower_path.endswith(".json"):
                 export_format = "json"
             else:
-                export_format = Prompt.ask(
-                    "Export format", choices=["json", "csv"], default="json"
+                export_format = interactive_choice(
+                    title="📤 Export Format",
+                    prompt_text="Choose the backup file format:",
+                    options=[
+                        ("json", "JSON Backup", "Supports Argon2id + AES-256-GCM encrypted backups"),
+                        ("csv", "CSV Spreadsheet", "Plaintext table compatible with other apps"),
+                    ],
+                    default_value="json",
                 )
         else:
-            export_format = Prompt.ask(
-                "Export format", choices=["json", "csv"], default="json"
+            export_format = interactive_choice(
+                title="📤 Export Format",
+                prompt_text="Choose the backup file format:",
+                options=[
+                    ("json", "JSON Backup", "Supports Argon2id + AES-256-GCM encrypted backups"),
+                    ("csv", "CSV Spreadsheet", "Plaintext table compatible with other apps"),
+                ],
+                default_value="json",
             )
+
+        if not export_format:
+            console.print("[dim]Export cancelled.[/dim]\n")
+            return
 
         encrypted = False
         passphrase: Optional[str] = None
 
         if export_format == "json":
-            mode = Prompt.ask(
-                "Export protection",
-                choices=["encrypted", "plaintext"],
-                default="encrypted",
+            mode = interactive_choice(
+                title="🔐 Export Protection",
+                prompt_text="Choose how to protect your JSON backup:",
+                options=[
+                    ("encrypted", "Encrypted with Passphrase", "Recommended — AES-256-GCM zero-knowledge backup"),
+                    ("plaintext", "Plaintext (Unencrypted)", "Writes raw passwords directly to disk"),
+                ],
+                default_value="encrypted",
             )
+            if not mode:
+                console.print("[dim]Export cancelled.[/dim]\n")
+                return
             encrypted = mode == "encrypted"
 
         if encrypted:
-            passphrase = typer.prompt(
-                "Enter export backup passphrase",
-                hide_input=True,
-                confirmation_prompt=True,
+            passphrase = interactive_text_input(
+                label="Enter export backup passphrase",
+                title="🔐 Encrypt Vault Backup",
+                hint="Used to derive the AES-256-GCM backup key via Argon2id",
+                password=True,
+                confirm_password=True,
+                show_strength=True,
+                required=True,
+                use_typer_fallback=True,
             )
             if not passphrase:
-                console.print("[bold red]Error: Export passphrase cannot be empty.[/bold red]\n")
+                console.print("[dim]Export cancelled.[/dim]\n")
                 return
         else:
-            console.print(
-                "[bold yellow]⚠️  Warning: Plaintext export writes all passwords unencrypted to disk.[/bold yellow]"
-            )
-            if not typer.confirm("Continue with plaintext export?", default=False):
+            if not interactive_confirm(
+                title="⚠️ Plaintext Export Warning",
+                message=(
+                    "[bold yellow]Plaintext export writes all passwords unencrypted to disk.[/bold yellow]\n"
+                    "Anyone with access to this file will be able to read your secrets."
+                ),
+                confirm_label="Export Unencrypted Anyway",
+                cancel_label="Cancel Export",
+                default=False,
+                danger=True,
+            ):
                 console.print("[dim]Export cancelled.[/dim]\n")
                 return
 
         if not filepath:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             default_name = f"securebox_export_{timestamp}.{export_format}"
-            filepath = Prompt.ask("Output file path", default=default_name).strip().strip("\"'")
+            entered_path = interactive_text_input(
+                label="Output file path",
+                title="📤 Save Backup File",
+                hint="Press Enter to accept the suggested filename or edit it",
+                default=default_name,
+                required=True,
+            )
+            if not entered_path:
+                console.print("[dim]Export cancelled.[/dim]\n")
+                return
+            filepath = entered_path.strip().strip("\"'")
 
         with console.status("[bold green]Writing export file...[/bold green]"):
             if export_format == "csv":
@@ -1479,7 +1741,15 @@ def _handle_import_vault(
     """Imports vault items from a JSON (encrypted or plaintext) or CSV file."""
     try:
         if not filepath:
-            filepath = Prompt.ask("Enter path to import file (.json or .csv)").strip()
+            filepath = (
+                interactive_text_input(
+                    label="Enter path to import file (.json or .csv)",
+                    title="📥 Import Vault Backup",
+                    hint="Example: securebox_export_20261229.json or passwords.csv",
+                    required=True,
+                )
+                or ""
+            ).strip()
         filepath = filepath.strip("\"'")
 
         if not filepath:
@@ -1488,7 +1758,17 @@ def _handle_import_vault(
 
         passphrase: Optional[str] = None
         if is_encrypted_export(filepath):
-            passphrase = typer.prompt("Enter export backup passphrase", hide_input=True)
+            passphrase = interactive_text_input(
+                label="Enter export backup passphrase",
+                title="🔐 Decrypt Encrypted Backup",
+                hint=f"Unlocking {filepath}",
+                password=True,
+                required=True,
+                use_typer_fallback=True,
+            )
+            if not passphrase:
+                console.print("[dim]Import cancelled.[/dim]\n")
+                return
 
         with console.status("[bold green]Reading and validating import file...[/bold green]"):
             parsed_items, warnings = load_import_items(
@@ -1526,7 +1806,17 @@ def _handle_import_vault(
             console.print("[dim]All items already exist in your vault.[/dim]\n")
             return
 
-        if not typer.confirm(f"Encrypt and upload {len(to_import)} item(s) to your vault?", default=True):
+        if not interactive_confirm(
+            title="📥 Confirm Vault Import",
+            message=(
+                f"[bold cyan]New Items to Import:[/bold cyan]  {len(to_import)}\n"
+                f"[dim]Duplicates Skipped:[/dim]   {skipped_dups}\n\n"
+                "Each item will be encrypted locally with your SVK before uploading."
+            ),
+            confirm_label=f"Encrypt & Import {len(to_import)} Item(s)",
+            cancel_label="Cancel Import",
+            default=True,
+        ):
             console.print("[dim]Import cancelled.[/dim]\n")
             return
 
@@ -1590,6 +1880,7 @@ def _print_help_table() -> None:
     table.add_row("2fa disable", "Disable two-factor authentication")
     table.add_row("export [path]", "Export vault to encrypted JSON, plaintext JSON, or CSV")
     table.add_row("import [path]", "Import vault items from JSON or CSV backup")
+    table.add_row("menu", "Switch to interactive arrow-key menu")
     table.add_row("help", "Show this list of commands")
     table.add_row("exit / quit", "Purge keys from RAM and exit the application")
     console.print(table)
