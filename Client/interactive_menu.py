@@ -15,6 +15,7 @@ from prompt_toolkit.layout.containers import Window
 from prompt_toolkit.layout.controls import FormattedTextControl
 from questionary import Choice, Style
 from rich import box
+from rich.align import Align
 from rich.console import Console, Group
 from rich.panel import Panel
 from rich.prompt import Prompt
@@ -47,6 +48,13 @@ MENU_STYLE = Style(
 BACK_SENTINEL = "__back__"
 SEARCH_SENTINEL = "__search__"
 CLEAR_SEARCH_SENTINEL = "__clear_search__"
+UPLOAD_FILE_SENTINEL = "__upload_file__"
+
+FILE_ACTIONS: List[Tuple[str, str, str, str]] = [
+    ("save_disk", "💾  Decrypt & Save to Disk", "Decrypt file in RAM and write to disk (mode 0600)", "s"),
+    ("delete", "🗑️   Delete File", "Permanently remove this encrypted file from your vault", "d"),
+    (BACK_SENTINEL, "↩️   Back to Files Table", "Return to your encrypted files list", "Esc"),
+]
 
 ITEM_ACTIONS: List[Tuple[str, str, str, str]] = [
     ("copy_pwd", "Copy Password", "Copy password to clipboard (auto-clears in 20s)", "c"),
@@ -449,8 +457,22 @@ def review_new_vault_item(draft: Dict[str, str], initial_reveal: bool = False) -
     return bool(app.run())
 
 
-def _fetch_decrypted_entries(api: ApiClient, svk: bytes) -> List[Dict[str, Any]]:
-    """Fetches and decrypts all vault items in RAM for interactive selection."""
+def _format_file_size(size_bytes: int) -> str:
+    """Formats byte size cleanly as B or KiB."""
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    return f"{size_bytes / 1024:.1f} KiB"
+
+
+def _fetch_decrypted_entries(
+    api: ApiClient,
+    svk: bytes,
+    only_files: bool = False,
+) -> List[Dict[str, Any]]:
+    """
+    Fetches and decrypts vault items in RAM, strictly separating login credentials
+    (only_files=False) from encrypted files (only_files=True).
+    """
     raw_items = api.list_vault_items()
     entries: List[Dict[str, Any]] = []
     for item in raw_items:
@@ -464,25 +486,45 @@ def _fetch_decrypted_entries(api: ApiClient, svk: bytes) -> List[Dict[str, Any]]
                 auth_tag_b64=item["auth_tag"],
             )
             data = json.loads(plaintext)
-            entries.append(
-                {
-                    "id": item_id,
-                    "title": data.get("title", "<No Title>"),
-                    "username": data.get("username", ""),
-                    "password": data.get("password", ""),
-                    "notes": data.get("notes", ""),
-                }
-            )
+            is_file = data.get("item_type") == "file"
+            if only_files and not is_file:
+                continue
+            if not only_files and is_file:
+                continue
+
+            if is_file:
+                entries.append(
+                    {
+                        "id": item_id,
+                        "item_type": "file",
+                        "title": data.get("title", "<No Title>"),
+                        "filename": data.get("filename", "unknown"),
+                        "size_bytes": int(data.get("size_bytes", 0)),
+                        "content_b64": data.get("content_b64", ""),
+                        "notes": data.get("notes", ""),
+                    }
+                )
+            else:
+                entries.append(
+                    {
+                        "id": item_id,
+                        "title": data.get("title", "<No Title>"),
+                        "username": data.get("username", ""),
+                        "password": data.get("password", ""),
+                        "notes": data.get("notes", ""),
+                    }
+                )
         except Exception:
-            entries.append(
-                {
-                    "id": item_id,
-                    "title": "DECRYPTION FAILED",
-                    "username": "-",
-                    "password": "",
-                    "notes": "Integrity check failed",
-                }
-            )
+            if not only_files:
+                entries.append(
+                    {
+                        "id": item_id,
+                        "title": "DECRYPTION FAILED",
+                        "username": "-",
+                        "password": "",
+                        "notes": "Integrity check failed",
+                    }
+                )
     return entries
 
 
@@ -569,18 +611,44 @@ def _build_interactive_table(
     return table
 
 
+def _build_empty_search_panel(
+    title: str,
+    query: Optional[str],
+    item_label: str = "passwords",
+) -> Panel:
+    """Builds a centered empty-state page when a search yields zero matches."""
+    q_text = f"'{query.strip()}'" if query and query.strip() else "your search"
+    body = Align.center(
+        f"\n\n[bold yellow]No matching {item_label} found for {q_text}.[/bold yellow]\n\n"
+        f"[dim]Press [bold cyan]/[/bold cyan] to search again, "
+        f"[bold yellow]x[/bold yellow] to show all {item_label}, "
+        f"or [bold red]Esc[/bold red] for Main Menu.[/dim]\n\n",
+        vertical="middle",
+    )
+    return Panel(
+        body,
+        title=f"[bold cyan]{title}[/bold cyan]  [dim](0 matches)[/dim]",
+        subtitle="[dim]/ Search Again · x Clear Filter · Esc Main Menu[/dim]",
+        border_style="cyan",
+        box=box.ROUNDED,
+        padding=(2, 4),
+    )
+
+
 def _run_table_selector(
     entries: List[Dict[str, Any]],
     title: str = "🔒 Your Decrypted Vault",
     has_filter: bool = False,
     initial_index: int = 0,
+    search_query: Optional[str] = None,
 ) -> Tuple[Any, int]:
     """
     Renders the Rich table interactively in the terminal, allowing direct ↑/↓ navigation
-    across table rows. Returns (selected_entry_or_sentinel, last_cursor_index).
+    across table rows (or a centered empty-state page when no matches exist).
+    Returns (selected_entry_or_sentinel, last_cursor_index).
     """
     state: Dict[str, Any] = {
-        "idx": max(0, min(initial_index, len(entries) - 1)),
+        "idx": max(0, min(initial_index, len(entries) - 1)) if entries else 0,
         "reveal": False,
         "status": "",
     }
@@ -594,16 +662,25 @@ def _run_table_selector(
             color_system="truecolor",
             width=max(70, term_size.columns - 1),
         )
-        tbl = _build_interactive_table(
-            entries=entries,
-            cursor_idx=state["idx"],
-            reveal_current=state["reveal"],
-            status_msg=state["status"],
-            title=title,
-            has_filter=has_filter,
-            term_lines=term_size.lines,
-        )
-        render_console.print(tbl)
+        if not entries:
+            render_console.print(
+                _build_empty_search_panel(
+                    title=title,
+                    query=search_query,
+                    item_label="passwords",
+                )
+            )
+        else:
+            tbl = _build_interactive_table(
+                entries=entries,
+                cursor_idx=state["idx"],
+                reveal_current=state["reveal"],
+                status_msg=state["status"],
+                title=title,
+                has_filter=has_filter,
+                term_lines=term_size.lines,
+            )
+            render_console.print(tbl)
         return ANSI(buf.getvalue())
 
     kb = KeyBindings()
@@ -611,6 +688,8 @@ def _run_table_selector(
     @kb.add("up")
     @kb.add("k")
     def _move_up(event: Any) -> None:
+        if not entries:
+            return
         state["idx"] = (state["idx"] - 1) % len(entries)
         state["reveal"] = False
         state["status"] = ""
@@ -618,12 +697,16 @@ def _run_table_selector(
     @kb.add("down")
     @kb.add("j")
     def _move_down(event: Any) -> None:
+        if not entries:
+            return
         state["idx"] = (state["idx"] + 1) % len(entries)
         state["reveal"] = False
         state["status"] = ""
 
     @kb.add("pageup")
     def _page_up(event: Any) -> None:
+        if not entries:
+            return
         term_lines = shutil.get_terminal_size((110, 30)).lines
         step = max(5, (term_lines - 9) // 2)
         state["idx"] = max(0, state["idx"] - step)
@@ -631,6 +714,8 @@ def _run_table_selector(
 
     @kb.add("pagedown")
     def _page_down(event: Any) -> None:
+        if not entries:
+            return
         term_lines = shutil.get_terminal_size((110, 30)).lines
         step = max(5, (term_lines - 9) // 2)
         state["idx"] = min(len(entries) - 1, state["idx"] + step)
@@ -638,20 +723,28 @@ def _run_table_selector(
 
     @kb.add("home")
     def _home(event: Any) -> None:
+        if not entries:
+            return
         state["idx"] = 0
         state["reveal"] = False
 
     @kb.add("end")
     def _end(event: Any) -> None:
+        if not entries:
+            return
         state["idx"] = len(entries) - 1
         state["reveal"] = False
 
     @kb.add("r")
     def _toggle_reveal(event: Any) -> None:
+        if not entries:
+            return
         state["reveal"] = not state["reveal"]
 
     @kb.add("c")
     def _quick_copy(event: Any) -> None:
+        if not entries:
+            return
         entry = entries[state["idx"]]
         pwd = entry.get("password", "")
         if not pwd:
@@ -672,6 +765,8 @@ def _run_table_selector(
 
     @kb.add("enter")
     def _select_row(event: Any) -> None:
+        if not entries:
+            return
         event.app.exit(result=entries[state["idx"]])
 
     @kb.add("escape")
@@ -928,14 +1023,6 @@ def _browse_vault_flow(
         else:
             entries = list(all_entries)
 
-        if not entries:
-            console.print(f"[yellow]No matching items found for '{current_query}'.[/yellow]\n")
-            if has_filter:
-                current_query = None
-                cursor_idx = 0
-                continue
-            return
-
         table_title = (
             f"🔍 Search Results: '{current_query.strip()}'"  # type: ignore[union-attr]
             if has_filter
@@ -947,6 +1034,7 @@ def _browse_vault_flow(
             title=table_title,
             has_filter=has_filter,
             initial_index=cursor_idx,
+            search_query=current_query,
         )
 
         if selected == SEARCH_SENTINEL:
@@ -977,6 +1065,348 @@ def _browse_vault_flow(
                 if not all_entries:
                     console.print("[dim]Your vault is now empty.[/dim]\n")
                     return
+
+
+def _build_files_table(
+    files: List[Dict[str, Any]],
+    cursor_idx: int,
+    title: str = "📁 Encrypted Vault Files",
+    has_filter: bool = False,
+    term_lines: int = 30,
+) -> Table:
+    """Builds a dedicated Rich table exclusively for encrypted vault files."""
+    page_size = max(5, (term_lines - 9) // 2)
+    total = len(files)
+    start, end = _compute_viewport(total=total, cursor_idx=cursor_idx, page_size=page_size)
+
+    range_hint = f"  [dim]({start + 1}–{end} of {total})[/dim]" if total > 0 else ""
+    filter_hint = " · [bold yellow]x[/bold yellow] Clear filter" if has_filter else ""
+    shortcuts = (
+        "[bold cyan]↑/↓[/bold cyan] Navigate · "
+        "[bold cyan]Enter[/bold cyan] Details / Download · "
+        "[bold green]u[/bold green] Upload New File · "
+        "[bold cyan]/[/bold cyan] Search"
+        f"{filter_hint} · "
+        "[bold red]Esc[/bold red] Main Menu"
+    )
+
+    table = Table(
+        title=f"{title}{range_hint}",
+        caption=shortcuts,
+        caption_justify="center",
+        box=box.ROUNDED,
+        show_lines=True,
+        header_style="bold magenta",
+        border_style="cyan",
+        padding=(0, 2),
+        expand=True,
+    )
+    table.add_column("#", style="bold white", justify="right", width=6, no_wrap=True)
+    table.add_column("Title", style="bold cyan", ratio=2, no_wrap=True)
+    table.add_column("Filename", style="green", ratio=2, no_wrap=True)
+    table.add_column("Size", style="yellow", width=12, justify="right", no_wrap=True)
+    table.add_column("Notes", style="dim", ratio=2, no_wrap=True)
+
+    for idx in range(start, end):
+        entry = files[idx]
+        is_sel = idx == cursor_idx
+        num_cell = f"[bold bright_cyan]❯ {idx + 1}[/bold bright_cyan]" if is_sel else str(idx + 1)
+        notes_line = " ".join((entry.get("notes") or "").splitlines())
+        table.add_row(
+            num_cell,
+            f"📄 {entry.get('title', '<Untitled>')}",
+            entry.get("filename", "unknown"),
+            _format_file_size(int(entry.get("size_bytes", 0))),
+            notes_line,
+            style="on #1e3a5f" if is_sel else None,
+        )
+
+    return table
+
+
+def _run_files_table_selector(
+    files: List[Dict[str, Any]],
+    title: str = "📁 Encrypted Vault Files",
+    has_filter: bool = False,
+    initial_index: int = 0,
+    search_query: Optional[str] = None,
+) -> Tuple[Any, int]:
+    """Interactive table selector dedicated to encrypted vault files."""
+    state = {"idx": max(0, min(initial_index, len(files) - 1)) if files else 0}
+
+    def _render_ansi() -> ANSI:
+        term_size = shutil.get_terminal_size((110, 30))
+        buf = io.StringIO()
+        c = Console(
+            file=buf,
+            force_terminal=True,
+            color_system="truecolor",
+            width=max(70, term_size.columns - 1),
+        )
+        if not files:
+            c.print(
+                _build_empty_search_panel(
+                    title=title,
+                    query=search_query,
+                    item_label="encrypted files",
+                )
+            )
+        else:
+            c.print(
+                _build_files_table(
+                    files=files,
+                    cursor_idx=state["idx"],
+                    title=title,
+                    has_filter=has_filter,
+                    term_lines=term_size.lines,
+                )
+            )
+        return ANSI(buf.getvalue())
+
+    kb = KeyBindings()
+
+    @kb.add("up")
+    @kb.add("k")
+    def _up(event: Any) -> None:
+        if not files:
+            return
+        state["idx"] = (state["idx"] - 1) % len(files)
+
+    @kb.add("down")
+    @kb.add("j")
+    def _down(event: Any) -> None:
+        if not files:
+            return
+        state["idx"] = (state["idx"] + 1) % len(files)
+
+    @kb.add("u")
+    @kb.add("a")
+    @kb.add("+")
+    def _upload(event: Any) -> None:
+        event.app.exit(result=UPLOAD_FILE_SENTINEL)
+
+    @kb.add("/")
+    def _search(event: Any) -> None:
+        event.app.exit(result=SEARCH_SENTINEL)
+
+    @kb.add("x")
+    def _clear(event: Any) -> None:
+        if has_filter:
+            event.app.exit(result=CLEAR_SEARCH_SENTINEL)
+
+    @kb.add("enter")
+    def _select(event: Any) -> None:
+        if not files:
+            return
+        event.app.exit(result=files[state["idx"]])
+
+    @kb.add("escape")
+    @kb.add("q")
+    @kb.add("c-c")
+    def _back(event: Any) -> None:
+        event.app.exit(result=BACK_SENTINEL)
+
+    control = FormattedTextControl(_render_ansi, focusable=True, show_cursor=False)
+    app: Application[Any] = Application(
+        layout=Layout(Window(content=control, always_hide_cursor=True)),
+        key_bindings=kb,
+        full_screen=False,
+        erase_when_done=True,
+    )
+    return app.run(), state["idx"]
+
+
+def _build_file_detail_panel(entry: Dict[str, Any], action_idx: int = 0) -> Panel:
+    """Builds the unified detail & action card for an encrypted vault file."""
+    info = Table.grid(padding=(0, 3))
+    info.add_column(style="bold cyan", no_wrap=True)
+    info.add_column(style="white")
+
+    info.add_row("Title", f"[bold white]{entry.get('title', '<Untitled>')}[/bold white]")
+    info.add_row("Original Filename", f"[bold green]{entry.get('filename', 'unknown')}[/bold green]")
+    info.add_row("Encrypted Payload Size", f"[bold yellow]{_format_file_size(int(entry.get('size_bytes', 0)))}[/bold yellow]")
+    info.add_row("Notes", f"[dim]{entry.get('notes') or '-'}[/dim]")
+    info.add_row("UUID", f"[dim]{entry.get('id', '-')}[/dim]")
+
+    act_table = Table(
+        box=box.SIMPLE_HEAD,
+        show_header=True,
+        header_style="bold magenta",
+        padding=(0, 2),
+        expand=True,
+    )
+    act_table.add_column("", width=3, no_wrap=True)
+    act_table.add_column("Action", style="bold cyan", width=28, no_wrap=True)
+    act_table.add_column("Key", style="bold yellow", width=6, justify="center", no_wrap=True)
+    act_table.add_column("Description", style="dim")
+
+    for idx, (_, label, desc, key_hint) in enumerate(FILE_ACTIONS):
+        is_sel = idx == action_idx
+        act_table.add_row(
+            "[bold bright_cyan]❯[/bold bright_cyan]" if is_sel else " ",
+            label,
+            key_hint,
+            desc,
+            style="on #1e3a5f" if is_sel else None,
+        )
+
+    return Panel(
+        Group(info, act_table),
+        title=f"[bold cyan]📄 {entry.get('title', 'Encrypted File')}[/bold cyan]",
+        subtitle="[dim]↑/↓ Navigate · Enter Select · s Save to Disk · d Delete · Esc Back[/dim]",
+        border_style="cyan",
+        box=box.ROUNDED,
+        padding=(1, 2),
+    )
+
+
+def _run_file_detail_view(entry: Dict[str, Any]) -> str:
+    """Runs the unified in-place detail card for an encrypted file."""
+    state = {"idx": 0}
+
+    def _render_ansi() -> ANSI:
+        cols = shutil.get_terminal_size((96, 26)).columns
+        buf = io.StringIO()
+        c = Console(
+            file=buf,
+            force_terminal=True,
+            color_system="truecolor",
+            width=min(96, max(66, cols - 2)),
+        )
+        c.print(_build_file_detail_panel(entry=entry, action_idx=state["idx"]))
+        return ANSI(buf.getvalue())
+
+    kb = KeyBindings()
+
+    @kb.add("up")
+    @kb.add("k")
+    def _up(event: Any) -> None:
+        state["idx"] = (state["idx"] - 1) % len(FILE_ACTIONS)
+
+    @kb.add("down")
+    @kb.add("j")
+    def _down(event: Any) -> None:
+        state["idx"] = (state["idx"] + 1) % len(FILE_ACTIONS)
+
+    @kb.add("s")
+    def _save(event: Any) -> None:
+        event.app.exit(result="save_disk")
+
+    @kb.add("d")
+    def _del(event: Any) -> None:
+        event.app.exit(result="delete")
+
+    @kb.add("enter")
+    def _enter(event: Any) -> None:
+        event.app.exit(result=FILE_ACTIONS[state["idx"]][0])
+
+    @kb.add("escape")
+    @kb.add("q")
+    @kb.add("c-c")
+    def _back(event: Any) -> None:
+        event.app.exit(result=BACK_SENTINEL)
+
+    control = FormattedTextControl(_render_ansi, focusable=True, show_cursor=False)
+    app: Application[str] = Application(
+        layout=Layout(Window(content=control, always_hide_cursor=True)),
+        key_bindings=kb,
+        full_screen=False,
+        erase_when_done=True,
+    )
+    return app.run()
+
+
+def _browse_files_flow(api: ApiClient, svk: bytes, console: Console) -> None:
+    """Dedicated Encrypted Files browser, completely separated from login passwords."""
+    from Client.main import (
+        _handle_add_file_item,
+        _handle_delete_vault_item,
+        _handle_save_file_item,
+    )
+
+    with console.status("[bold green]Fetching & decrypting secure files...[/bold green]"):
+        all_files = _fetch_decrypted_entries(api=api, svk=svk, only_files=True)
+
+    current_query: Optional[str] = None
+    cursor_idx = 0
+
+    while True:
+        if not all_files:
+            empty_choice = run_menu_card(
+                title="📁 Encrypted Vault Files",
+                header_info="[dim]You have no encrypted files stored yet (supports SSH keys, .env, certificates up to 512 KiB).[/dim]",
+                options=[
+                    ("upload", "📤  Upload & Encrypt a File", "Encrypt a local file with your SVK and store it"),
+                    (BACK_SENTINEL, "↩️   Back to Main Menu", "Return to Main Menu"),
+                ],
+                allow_esc=True,
+                esc_value=BACK_SENTINEL,
+            )
+            if empty_choice == "upload":
+                _handle_add_file_item(api=api, svk=svk)
+                with console.status("[bold green]Refreshing secure files...[/bold green]"):
+                    all_files = _fetch_decrypted_entries(api=api, svk=svk, only_files=True)
+                continue
+            return
+
+        has_filter = bool(current_query and current_query.strip())
+        if has_filter:
+            q = current_query.strip().lower()  # type: ignore[union-attr]
+            files = [
+                f
+                for f in all_files
+                if q in f"{f['title']} {f['filename']} {f['notes']}".lower()
+            ]
+        else:
+            files = list(all_files)
+
+        tbl_title = (
+            f"🔍 Encrypted Files Matching '{current_query.strip()}'"  # type: ignore[union-attr]
+            if has_filter
+            else "📁 Encrypted Vault Files"
+        )
+        selected, cursor_idx = _run_files_table_selector(
+            files=files,
+            title=tbl_title,
+            has_filter=has_filter,
+            initial_index=cursor_idx,
+            search_query=current_query,
+        )
+
+        if selected == UPLOAD_FILE_SENTINEL:
+            _handle_add_file_item(api=api, svk=svk)
+            with console.status("[bold green]Refreshing secure files...[/bold green]"):
+                all_files = _fetch_decrypted_entries(api=api, svk=svk, only_files=True)
+            continue
+
+        if selected == SEARCH_SENTINEL:
+            new_q = interactive_text_input(
+                label="Search Encrypted Files",
+                title="🔍 Filter Encrypted Files",
+                hint="Match by title, filename, or notes (leave empty to show all)",
+                default=current_query or "",
+            )
+            if new_q is not None:
+                current_query = new_q if new_q.strip() else None
+                cursor_idx = 0
+            continue
+
+        if selected == CLEAR_SEARCH_SENTINEL:
+            current_query = None
+            cursor_idx = 0
+            continue
+
+        if selected is None or selected == BACK_SENTINEL:
+            return
+
+        if isinstance(selected, dict):
+            outcome = _run_file_detail_view(selected)
+            if outcome == "save_disk":
+                _handle_save_file_item(api=api, svk=svk, item_id=selected["id"])
+            elif outcome == "delete":
+                _handle_delete_vault_item(api=api, item_id=selected["id"])
+                with console.status("[bold green]Refreshing secure files...[/bold green]"):
+                    all_files = _fetch_decrypted_entries(api=api, svk=svk, only_files=True)
 
 
 def _portability_submenu(api: ApiClient, svk: bytes, console: Console) -> None:
@@ -1029,11 +1459,12 @@ def _security_submenu(api: ApiClient, svk: bytes, console: Console) -> None:
 
 
 MAIN_MENU_OPTIONS: List[Tuple[str, str, str]] = [
-    ("browse", "🔑  Browse Vault", "Navigate your accounts directly inside the Rich table"),
-    ("search", "🔍  Search Vault", "Filter accounts by title, username, email, or notes"),
+    ("browse", "🔑  Browse Passwords", "Navigate your login accounts directly inside the Rich table"),
+    ("search", "🔍  Search Passwords", "Filter login accounts by title, username, email, or notes"),
     ("add", "➕  Add New Account", "Open the account form to encrypt & store a new login"),
-    ("generate", "🎲  Password Generator", "Create a high-entropy password or Diceware passphrase"),
-    ("health", "🛡️   Vault Health Audit", "Scan in RAM for weak or reused passwords"),
+    ("files", "📁  Encrypted Files", "Dedicated vault section for SSH keys, .env, and secure files"),
+    ("generate", "🎲  Password Generator", "Generate secrets or view your last 15 generated passwords"),
+    ("health", "🛡️   Vault Health Audit", "Scan login passwords in RAM for weak or reused secrets"),
     ("portability", "📦  Import / Export", "Create or restore encrypted JSON and CSV backups"),
     ("security", "⚙️   Security Settings", "Rotate master password (O(1)) or configure 2FA"),
     ("classic", "💻  Typed Command Mode", "Switch to the traditional CLI prompt"),
@@ -1100,6 +1531,8 @@ def run_interactive_menu(
                 _browse_vault_flow(api=api, svk=svk, console=console, query=query)
         elif choice == "add":
             _handle_add_vault_item(api=api, svk=svk)
+        elif choice == "files":
+            _browse_files_flow(api=api, svk=svk, console=console)
         elif choice == "generate":
             _handle_generate_password(api=api, svk=svk)
         elif choice == "health":

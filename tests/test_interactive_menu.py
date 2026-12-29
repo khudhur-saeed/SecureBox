@@ -14,6 +14,7 @@ from Client.interactive_menu import (
     _browse_vault_flow,
     _build_choice_panel,
     _build_confirm_panel,
+    _build_empty_search_panel,
     _build_interactive_table,
     _build_item_detail_panel,
     _build_new_item_review_panel,
@@ -242,6 +243,35 @@ def test_browse_vault_in_page_search_shortcut(monkeypatch):
     assert api.list_vault_items.call_count == 1
 
 
+def test_browse_vault_empty_search_stays_on_page_with_centered_message(monkeypatch):
+    svk = os.urandom(32)
+    items = [
+        _make_item(svk, "11111111-1111-1111-1111-111111111111", "GitHub", "alice", "pw1"),
+    ]
+    api = MagicMock()
+    api.list_vault_items.return_value = items
+
+    seen_counts = []
+
+    def fake_table_selector(entries, **kw):
+        seen_counts.append(len(entries))
+        if len(seen_counts) == 1:
+            assert kw.get("search_query") == "nonexistent"
+            return BACK_SENTINEL, 0
+        return BACK_SENTINEL, 0
+
+    monkeypatch.setattr("Client.interactive_menu._run_table_selector", fake_table_selector)
+    _browse_vault_flow(api=api, svk=svk, console=Console(quiet=True), query="nonexistent")
+    assert seen_counts == [0]
+
+    buf = io.StringIO()
+    Console(file=buf, width=90).print(
+        _build_empty_search_panel(title="🔍 Search Results: 'test'", query="test")
+    )
+    rendered = buf.getvalue()
+    assert "No matching passwords found for 'test'." in rendered
+
+
 def test_run_interactive_menu_switch_to_classic_and_exit(monkeypatch):
     svk = os.urandom(32)
     api = MagicMock()
@@ -276,9 +306,12 @@ def test_ui_dialogs_menu_card_and_live_pipe_inputs(monkeypatch):
     from Client.interactive_menu import MAIN_MENU_OPTIONS
     from Client.ui_dialogs import (
         _strength_bar_tokens,
+        build_generated_secret_panel,
         build_menu_card_panel,
         interactive_account_form,
         interactive_text_input,
+        run_generated_secret_dialog,
+        run_menu_card,
     )
 
     # 1. Verify Main Menu Rich Panel card rendering
@@ -293,7 +326,8 @@ def test_ui_dialogs_menu_card_and_live_pipe_inputs(monkeypatch):
         )
     )
     menu_out = buf.getvalue()
-    assert "Browse Vault" in menu_out
+    assert "Browse Passwords" in menu_out
+    assert "Encrypted Files" in menu_out
     assert "alice@example.com" in menu_out
 
     # 2. Verify live strength bar tokens
@@ -319,3 +353,35 @@ def test_ui_dialogs_menu_card_and_live_pipe_inputs(monkeypatch):
             assert form_data["username"] == "test_user"
             assert len(form_data["password"]) == 20
             assert form_data["notes"] == "my note"
+
+    # 4. Verify run_menu_card Down arrow moves forward (+1) and Up arrow moves backward (-1)
+    with create_pipe_input() as pipe_in:
+        with create_app_session(input=pipe_in, output=DummyOutput()):
+            # Down -> Down -> Up -> Enter => lands on index 1 ("search")
+            pipe_in.send_text("\x1b[B\x1b[B\x1b[A\r")
+            picked = run_menu_card(title="Main Menu", options=MAIN_MENU_OPTIONS, allow_esc=False)
+            assert picked == "search"
+
+    # 5. Verify Generated Secret dialog Copy ('c') + Esc ('\x1b')
+    copied_secret = {}
+    monkeypatch.setattr(
+        "Client.ui_dialogs.copy_to_clipboard",
+        lambda secret, clear_after_seconds=20: copied_secret.setdefault("val", secret) == secret,
+    )
+    buf_gen = io.StringIO()
+    Console(file=buf_gen, force_terminal=True, width=90).print(
+        build_generated_secret_panel("MyGenPass123!")
+    )
+    assert "Copy Secret" in buf_gen.getvalue()
+
+    with create_pipe_input() as pipe_in:
+        with create_app_session(input=pipe_in, output=DummyOutput()):
+            # Press 'c' to copy, then Esc to close without saving
+            pipe_in.send_text("c\x1b")
+            should_save, final_sec = run_generated_secret_dialog(
+                initial_secret="MyGenPass123!",
+                regenerate_fn=lambda: "RegenPass456!",
+            )
+            assert should_save is False
+            assert final_sec == "MyGenPass123!"
+            assert copied_secret["val"] == "MyGenPass123!"

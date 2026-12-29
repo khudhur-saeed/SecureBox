@@ -18,6 +18,13 @@ from rich.panel import Panel
 from rich.table import Table
 from wcwidth import wcswidth
 
+from Client.clipboard import copy_to_clipboard
+from Client.gen_history import (
+    MAX_GENERATED_HISTORY,
+    clear_generated_history,
+    load_generated_history,
+    record_generated_secret,
+)
 from Client.generator import calculate_entropy, generate_passphrase, generate_password
 
 DIALOG_PT_STYLE = PTStyle.from_dict(
@@ -343,6 +350,7 @@ def interactive_text_input(
 def interactive_account_form(
     form_title: str = "➕ Add New Vault Account",
     initial: Optional[Dict[str, str]] = None,
+    svk: Optional[bytes] = None,
 ) -> Optional[Dict[str, str]]:
     """
     Displays a single unified rounded form window for adding or editing a vault account.
@@ -542,6 +550,8 @@ def interactive_account_form(
     @kb.add("c-g")
     def _gen_pwd(event: Any) -> None:
         pwd = generate_password(length=20)
+        if svk is not None:
+            record_generated_secret(svk=svk, secret=pwd, kind="password")
         b_pwd.set_document(Document(pwd, len(pwd)))
         state["reveal"] = True
         state["error"] = ""
@@ -549,6 +559,8 @@ def interactive_account_form(
     @kb.add("c-p")
     def _gen_phrase(event: Any) -> None:
         phrase = generate_passphrase(num_words=4)
+        if svk is not None:
+            record_generated_secret(svk=svk, secret=phrase, kind="passphrase")
         b_pwd.set_document(Document(phrase, len(phrase)))
         state["reveal"] = True
         state["error"] = ""
@@ -568,6 +580,8 @@ def interactive_account_form(
             _try_save(event)
         elif f == 5:
             pwd = generate_password(length=20)
+            if svk is not None:
+                record_generated_secret(svk=svk, secret=pwd, kind="password")
             b_pwd.set_document(Document(pwd, len(pwd)))
             state["reveal"] = True
             state["error"] = ""
@@ -674,7 +688,7 @@ def run_menu_card(
     @kb.add("down")
     @kb.add("j")
     def _down(event: Any) -> None:
-        state["idx"] = (state["idx"] - 1) % len(options)
+        state["idx"] = (state["idx"] + 1) % len(options)
 
     @kb.add("enter")
     def _enter(event: Any) -> None:
@@ -685,6 +699,342 @@ def run_menu_card(
     def _esc(event: Any) -> None:
         if allow_esc:
             event.app.exit(result=esc_value)
+
+    control = FormattedTextControl(_render_ansi, focusable=True, show_cursor=False)
+    app: Application[Optional[str]] = Application(
+        layout=Layout(Window(content=control, always_hide_cursor=True)),
+        key_bindings=kb,
+        full_screen=False,
+        erase_when_done=True,
+    )
+    return app.run()
+
+
+GENERATED_SECRET_ACTIONS: List[Tuple[str, str, str, str]] = [
+    ("copy", "📋  Copy Secret", "Copy to clipboard (auto-clears in 20s)", "c"),
+    ("save", "💾  Save to Vault", "Open account form with this secret pre-filled", "s"),
+    ("copy_and_save", "✨  Copy & Save to Vault", "Copy to clipboard and save to a new vault entry", "Enter"),
+    ("regen", "🔄  Regenerate", "Generate another secret with the same settings", "g"),
+    ("history", "🕘  Generated History", f"Browse your last {MAX_GENERATED_HISTORY} generated passwords", "h"),
+    ("done", "↩️   Done", "Return without saving to vault", "Esc"),
+]
+
+
+def build_generated_secret_panel(
+    secret_val: str,
+    action_idx: int = 0,
+    status_msg: str = "",
+) -> Panel:
+    """Builds the Rich Panel for a newly generated password or passphrase."""
+    entropy_val, rating = calculate_entropy(secret_val)
+    ratio = max(0.0, min(1.0, entropy_val / 100.0))
+    filled = round(ratio * 16)
+    bar = ("█" * filled) + ("░" * (16 - filled))
+    bar_color = "bright_green" if entropy_val >= 60 else ("yellow" if entropy_val >= 45 else "red")
+
+    info = Table.grid(padding=(0, 3))
+    info.add_column(style="bold cyan", no_wrap=True)
+    info.add_column(style="white")
+    info.add_row("Generated Secret", f"[bold white on #1e3a5f]  {secret_val}  [/bold white on #1e3a5f]")
+    info.add_row(
+        "Strength",
+        f"[{bar_color}]{bar}[/{bar_color}]  [bold]{entropy_val} bits[/bold] ({rating})",
+    )
+
+    act_table = Table(
+        box=box.SIMPLE_HEAD,
+        show_header=True,
+        header_style="bold magenta",
+        padding=(0, 2),
+        expand=True,
+    )
+    act_table.add_column("", width=3, no_wrap=True)
+    act_table.add_column("Action", style="bold cyan", width=26, no_wrap=True)
+    act_table.add_column("Key", style="bold yellow", width=7, justify="center", no_wrap=True)
+    act_table.add_column("Description", style="dim")
+
+    for idx, (_, label, desc, key_hint) in enumerate(GENERATED_SECRET_ACTIONS):
+        is_sel = idx == action_idx
+        act_table.add_row(
+            "[bold bright_cyan]❯[/bold bright_cyan]" if is_sel else " ",
+            label,
+            key_hint,
+            desc,
+            style="on #1e3a5f" if is_sel else None,
+        )
+
+    parts: List[Any] = [info, act_table]
+    if status_msg:
+        parts.append(status_msg)
+
+    return Panel(
+        Group(*parts),
+        title="[bold cyan]🎲 Generated Secret Ready[/bold cyan]",
+        subtitle="[dim]↑/↓ Navigate · Enter Select · c Copy · s Save · g Regenerate · Esc Done[/dim]",
+        border_style="cyan",
+        box=box.ROUNDED,
+        padding=(1, 2),
+    )
+
+
+def run_generated_secret_dialog(
+    initial_secret: str,
+    regenerate_fn: Callable[[], str],
+    svk: Optional[bytes] = None,
+) -> Tuple[bool, str]:
+    """
+    Displays the interactive Generated Secret dialog with Copy, Save, Copy & Save,
+    Regenerate, and Done options.
+    Returns (should_save_to_vault, final_secret_value).
+    """
+    if not sys.stdin.isatty():
+        import Client.main as main_mod
+
+        should_save = bool(
+            main_mod.typer.confirm(
+                "Do you want to save this generated secret to your vault now?",
+                default=False,
+            )
+        )
+        return should_save, initial_secret
+
+    state: Dict[str, Any] = {
+        "secret": initial_secret,
+        "idx": 0,
+        "status": "",
+    }
+
+    def _do_copy() -> bool:
+        if copy_to_clipboard(state["secret"], clear_after_seconds=20):
+            state["status"] = "[bold green]✓ Copied secret to clipboard (auto-clears in 20s).[/bold green]"
+            return True
+        state["status"] = "[bold yellow]⚠️  No clipboard tool found (install wl-copy / xclip / xsel).[/bold yellow]"
+        return False
+
+    def _render_ansi() -> ANSI:
+        cols = shutil.get_terminal_size((96, 26)).columns
+        buf = io.StringIO()
+        c = Console(
+            file=buf,
+            force_terminal=True,
+            color_system="truecolor",
+            width=min(96, max(66, cols - 4)),
+        )
+        c.print(
+            build_generated_secret_panel(
+                secret_val=state["secret"],
+                action_idx=state["idx"],
+                status_msg=state["status"],
+            )
+        )
+        return ANSI(buf.getvalue())
+
+    kb = KeyBindings()
+
+    @kb.add("up")
+    @kb.add("k")
+    def _up(event: Any) -> None:
+        state["idx"] = (state["idx"] - 1) % len(GENERATED_SECRET_ACTIONS)
+
+    @kb.add("down")
+    @kb.add("j")
+    def _down(event: Any) -> None:
+        state["idx"] = (state["idx"] + 1) % len(GENERATED_SECRET_ACTIONS)
+
+    @kb.add("c")
+    def _copy_key(event: Any) -> None:
+        _do_copy()
+
+    @kb.add("s")
+    def _save_key(event: Any) -> None:
+        event.app.exit(result=True)
+
+    @kb.add("g")
+    def _regen_key(event: Any) -> None:
+        state["secret"] = regenerate_fn()
+        state["status"] = "[bold cyan]🔄 Generated a fresh secret (saved to history).[/bold cyan]"
+
+    @kb.add("h")
+    def _hist_key(event: Any) -> None:
+        event.app.exit(result="history")
+
+    @kb.add("enter")
+    def _enter(event: Any) -> None:
+        act = GENERATED_SECRET_ACTIONS[state["idx"]][0]
+        if act == "copy":
+            _do_copy()
+        elif act == "save":
+            event.app.exit(result=True)
+        elif act == "copy_and_save":
+            _do_copy()
+            event.app.exit(result=True)
+        elif act == "regen":
+            state["secret"] = regenerate_fn()
+            state["status"] = "[bold cyan]🔄 Generated a fresh secret (saved to history).[/bold cyan]"
+        elif act == "history":
+            event.app.exit(result="history")
+        else:
+            event.app.exit(result=False)
+
+    @kb.add("escape")
+    @kb.add("q")
+    @kb.add("c-c")
+    def _done(event: Any) -> None:
+        event.app.exit(result=False)
+
+    control = FormattedTextControl(_render_ansi, focusable=True, show_cursor=False)
+    app: Application[Any] = Application(
+        layout=Layout(Window(content=control, always_hide_cursor=True)),
+        key_bindings=kb,
+        full_screen=False,
+        erase_when_done=True,
+    )
+    res = app.run()
+    if res == "history" and svk is not None:
+        picked = run_generated_history_dialog(svk=svk)
+        if picked:
+            return True, picked
+        return False, state["secret"]
+    return bool(res), state["secret"]
+
+
+def build_generated_history_table(
+    entries_newest_first: List[Dict[str, Any]],
+    cursor_idx: int = 0,
+    reveal_current: bool = False,
+    reveal_all: bool = False,
+    status_msg: str = "",
+) -> Table:
+    """Builds a Rich Table displaying up to the last 15 generated secrets (newest first)."""
+    shortcuts = (
+        "[bold cyan]↑/↓[/bold cyan] Navigate · "
+        "[bold green]c[/bold green] Copy · "
+        "[bold yellow]r[/bold yellow] Reveal Row · "
+        "[bold yellow]a[/bold yellow] Reveal All · "
+        "[bold cyan]Enter/s[/bold cyan] Save to Vault · "
+        "[bold red]x[/bold red] Clear History · "
+        "[bold red]Esc[/bold red] Back"
+    )
+    caption = f"{status_msg}\n{shortcuts}" if status_msg else shortcuts
+
+    table = Table(
+        title=f"🕘 Generated Password History  [dim](Last {len(entries_newest_first)} of {MAX_GENERATED_HISTORY} max)[/dim]",
+        caption=caption,
+        caption_justify="center",
+        box=box.ROUNDED,
+        show_lines=True,
+        header_style="bold magenta",
+        border_style="cyan",
+        padding=(0, 2),
+        expand=True,
+    )
+    table.add_column("#", style="bold white", justify="right", width=6, no_wrap=True)
+    table.add_column("Generated Secret", style="bold yellow", ratio=3, min_width=18, no_wrap=True)
+    table.add_column("Type", style="cyan", ratio=1, no_wrap=True)
+    table.add_column("Strength", style="green", ratio=2, no_wrap=True)
+    table.add_column("Generated At", style="dim", ratio=2, no_wrap=True)
+
+    for idx, item in enumerate(entries_newest_first):
+        is_sel = idx == cursor_idx
+        raw_sec = item.get("secret", "")
+        shown_sec = raw_sec if (reveal_all or (is_sel and reveal_current)) else "••••••••••••"
+        num_cell = f"[bold bright_cyan]❯ {idx + 1}[/bold bright_cyan]" if is_sel else str(idx + 1)
+        strength_str = f"{item.get('entropy', 0)} bits ({item.get('rating', '')})"
+        table.add_row(
+            num_cell,
+            shown_sec,
+            item.get("kind", "password"),
+            strength_str,
+            item.get("created_at", "-"),
+            style="on #1e3a5f" if is_sel else None,
+        )
+
+    return table
+
+
+def run_generated_history_dialog(svk: bytes) -> Optional[str]:
+    """
+    Opens the interactive table of the last 15 SVK-encrypted generated passwords.
+    Returns a secret string if the user selects one to save to the vault, else None.
+    """
+    entries = list(reversed(load_generated_history(svk=svk)))
+    if not entries:
+        return "__empty__"
+
+    state: Dict[str, Any] = {
+        "idx": 0,
+        "reveal_row": False,
+        "reveal_all": False,
+        "status": "",
+    }
+
+    def _render_ansi() -> ANSI:
+        cols = shutil.get_terminal_size((108, 30)).columns
+        buf = io.StringIO()
+        c = Console(
+            file=buf,
+            force_terminal=True,
+            color_system="truecolor",
+            width=max(72, cols - 2),
+        )
+        c.print(
+            build_generated_history_table(
+                entries_newest_first=entries,
+                cursor_idx=state["idx"],
+                reveal_current=state["reveal_row"],
+                reveal_all=state["reveal_all"],
+                status_msg=state["status"],
+            )
+        )
+        return ANSI(buf.getvalue())
+
+    kb = KeyBindings()
+
+    @kb.add("up")
+    @kb.add("k")
+    def _up(event: Any) -> None:
+        state["idx"] = (state["idx"] - 1) % len(entries)
+        state["reveal_row"] = False
+        state["status"] = ""
+
+    @kb.add("down")
+    @kb.add("j")
+    def _down(event: Any) -> None:
+        state["idx"] = (state["idx"] + 1) % len(entries)
+        state["reveal_row"] = False
+        state["status"] = ""
+
+    @kb.add("r")
+    def _rev_row(event: Any) -> None:
+        state["reveal_row"] = not state["reveal_row"]
+
+    @kb.add("a")
+    def _rev_all(event: Any) -> None:
+        state["reveal_all"] = not state["reveal_all"]
+
+    @kb.add("c")
+    def _copy(event: Any) -> None:
+        sec = entries[state["idx"]].get("secret", "")
+        if sec and copy_to_clipboard(sec, clear_after_seconds=20):
+            state["status"] = "[bold green]✓ Copied secret to clipboard (auto-clears in 20s).[/bold green]"
+        else:
+            state["status"] = "[bold yellow]⚠️  No clipboard tool found (install wl-copy / xclip / xsel).[/bold yellow]"
+
+    @kb.add("s")
+    @kb.add("enter")
+    def _save(event: Any) -> None:
+        event.app.exit(result=entries[state["idx"]].get("secret"))
+
+    @kb.add("x")
+    def _clear(event: Any) -> None:
+        clear_generated_history(svk=svk)
+        event.app.exit(result="__cleared__")
+
+    @kb.add("escape")
+    @kb.add("q")
+    @kb.add("c-c")
+    def _back(event: Any) -> None:
+        event.app.exit(result=None)
 
     control = FormattedTextControl(_render_ansi, focusable=True, show_cursor=False)
     app: Application[Optional[str]] = Application(

@@ -6,6 +6,7 @@ import hmac
 import hashlib
 import time
 import uuid
+from pathlib import Path
 from typing import Dict, Optional
 from datetime import datetime
 import httpx
@@ -30,7 +31,9 @@ from Client.crypto import (
     unwrap_recovery_svk,
     compute_svk_commitment,
 )
+from Client.gen_history import record_generated_secret
 from Client.generator import generate_passphrase, generate_password, calculate_entropy
+from Client.ui_dialogs import run_generated_history_dialog, run_generated_secret_dialog
 from Client.interactive_menu import (
     interactive_account_form,
     interactive_choice,
@@ -541,10 +544,14 @@ SHELL_COMMANDS = [
     "show",
     "copy",
     "add",
+    "files",
+    "add-file",
+    "save-file",
     "update",
     "search",
     "delete",
     "generate",
+    "gen-history",
     "health",
     "export",
     "import",
@@ -674,6 +681,20 @@ def _interactive_vault_session(
             elif cmd_lower == "add":
                 _handle_add_vault_item(api=api, svk=svk)
 
+            elif cmd_lower == "files":
+                _handle_list_files(api=api, svk=svk, index_map=index_map)
+
+            elif cmd_lower == "add-file" or cmd_lower.startswith("add-file "):
+                parts = command.split(maxsplit=1)
+                filepath = parts[1].strip() if len(parts) > 1 else None
+                _handle_add_file_item(api=api, svk=svk, filepath=filepath)
+
+            elif cmd_lower == "save-file" or cmd_lower.startswith("save-file "):
+                parts = command.split(maxsplit=2)
+                target = _resolve_item_id(parts[1] if len(parts) > 1 else None, index_map)
+                dest = parts[2].strip() if len(parts) > 2 else None
+                _handle_save_file_item(api=api, svk=svk, item_id=target, dest_path=dest)
+
             elif cmd_lower.startswith("update"):
                 parts = command.split(maxsplit=1)
                 item_id = _resolve_item_id(parts[1] if len(parts) > 1 else None, index_map)
@@ -703,6 +724,9 @@ def _interactive_vault_session(
                     reveal=reveal,
                     index_map=index_map,
                 )
+
+            elif cmd_lower in ("gen-history", "generated-history"):
+                _handle_generated_history(api=api, svk=svk)
 
             elif cmd_lower.startswith("generate") or cmd_lower == "gen":
                 _handle_generate_password(api=api, svk=svk)
@@ -771,10 +795,9 @@ def _handle_list_vault(
         table.add_column("Password", style="yellow", no_wrap=True)
         table.add_column("Notes", style="dim")
 
-        for idx, item in enumerate(raw_items, start=1):
+        row_num = 0
+        for item in raw_items:
             item_id = str(item["id"])
-            if index_map is not None:
-                index_map[str(idx)] = item_id
             nonce_b64 = item["nonce"]
             ciphertext_b64 = item["ciphertext"]
             auth_tag_b64 = item["auth_tag"]
@@ -788,23 +811,36 @@ def _handle_list_vault(
                     auth_tag_b64=auth_tag_b64,
                 )
                 secret_data = json.loads(plaintext_str)
+                if secret_data.get("item_type") == "file":
+                    continue
+
+                row_num += 1
+                if index_map is not None:
+                    index_map[str(row_num)] = item_id
 
                 title = secret_data.get("title", "<No Title>")
                 username = secret_data.get("username", "<N/A>")
                 secret_pwd = _mask_password(secret_data.get("password", ""), reveal=reveal)
                 notes = secret_data.get("notes", "")
 
-                table.add_row(str(idx), item_id, title, username, secret_pwd, notes)
+                table.add_row(str(row_num), item_id, title, username, secret_pwd, notes)
 
             except Exception:
+                row_num += 1
+                if index_map is not None:
+                    index_map[str(row_num)] = item_id
                 table.add_row(
-                    str(idx),
+                    str(row_num),
                     item_id,
                     "[bold red]DECRYPTION FAILED[/bold red]",
                     "-",
                     "-",
                     "[red]Integrity check failed[/red]",
                 )
+
+        if row_num == 0:
+            console.print("[dim]No login passwords stored yet (use 'files' to view encrypted files).[/dim]\n")
+            return
 
         console.print(table)
         if not reveal:
@@ -822,7 +858,7 @@ def _handle_list_vault(
 def _handle_add_vault_item(api: ApiClient, svk: bytes) -> None:
     """Opens the unified rounded account form, encrypts with AES-256-GCM, and uploads."""
     if sys.stdin.isatty():
-        payload_dict = interactive_account_form(form_title="➕ Add New Vault Account")
+        payload_dict = interactive_account_form(form_title="➕ Add New Vault Account", svk=svk)
         if not payload_dict:
             console.print("[dim]Add account cancelled.[/dim]\n")
             return
@@ -847,8 +883,10 @@ def _handle_add_vault_item(api: ApiClient, svk: bytes) -> None:
             return
         if gen_choice == "generate":
             password = generate_password(length=20)
+            record_generated_secret(svk=svk, secret=password, kind="password")
         elif gen_choice == "passphrase":
             password = generate_passphrase(num_words=4)
+            record_generated_secret(svk=svk, secret=password, kind="passphrase")
         else:
             password = Prompt.ask("Enter secret password", password=True)
         if not password:
@@ -940,6 +978,7 @@ def _handle_update_vault_item(api: ApiClient, svk: bytes, item_id: Optional[str]
                     "password": current_data.get("password", ""),
                     "notes": current_data.get("notes", ""),
                 },
+                svk=svk,
             )
             if not updated_dict:
                 console.print("[dim]Edit cancelled.[/dim]\n")
@@ -1061,6 +1100,8 @@ def _handle_search_vault(
                     auth_tag_b64=auth_tag_b64,
                 )
                 secret_data = json.loads(plaintext_str)
+                if secret_data.get("item_type") == "file":
+                    continue
 
                 title = secret_data.get("title", "<No Title>")
                 username = secret_data.get("username", "<N/A>")
@@ -1277,72 +1318,14 @@ def _handle_vault_health(api: ApiClient, svk: bytes) -> None:
         )
     except Exception as e:
         console.print(f"[bold red]Vault health audit failed: {e}[/bold red]\n")
-def _handle_generate_password(api: ApiClient, svk: bytes)-> None:
-    """Prompts for preferences, generates a CSPRNG secret, and optionally saves it directly to the vault."""
-    gen_type = interactive_choice(
-        title="🎲 Secret Generator",
-        prompt_text="Choose the type of secret to generate:",
-        options=[
-            ("password", "Random Password", "High-entropy character password (letters, digits, symbols)"),
-            ("passphrase", "Diceware Passphrase", "Memorable multi-word passphrase"),
-        ],
-        default_value="password",
-    )
-    if gen_type is None:
-        return
-    if gen_type == "password":
-        length_str = interactive_text_input(
-            label="Password Length",
-            title="🎲 Password Generator",
-            hint="Recommended: 16–32 characters",
-            default="20",
-        )
-        if length_str is None:
-            return
-        try:
-            length = int(length_str)
-        except ValueError:
-            length = 20
-
-        secret_val = generate_password(length=length)
-      
-    else:
-        words_str = interactive_text_input(
-            label="Number of Words",
-            title="🎲 Passphrase Generator",
-            hint="Recommended: 4–6 Diceware words",
-            default="4",
-        )
-        if words_str is None:
-            return
-        try:
-            num_words = int(words_str)
-        except ValueError:
-            num_words = 4
-
-        secret_val = generate_passphrase(num_words=num_words)
-
-    entropy_val, rating = calculate_entropy(secret_val)
-
-    save_confirm = interactive_confirm(
-        title="🎲 Generated Secret Ready",
-        message=(
-            f"[bold green]Secret:[/bold green]   [bold white on blue] {secret_val} [/bold white on blue]\n"
-            f"[bold cyan]Strength:[/bold cyan] {entropy_val} bits ({rating})\n\n"
-            "Would you like to save this generated secret to a new vault entry?"
-        ),
-        confirm_label="Save to Vault",
-        cancel_label="Done (Don't Save)",
-        default=False,
-    )
-    if not save_confirm:
-        return
-
+def _save_secret_to_vault(api: ApiClient, svk: bytes, secret_val: str) -> None:
+    """Opens the account form pre-filled with `secret_val`, encrypts, and uploads."""
     default_note = f"Auto-generated on {datetime.now().strftime('%Y-%m-%d %H:%M')}"
     if sys.stdin.isatty():
         payload_dict = interactive_account_form(
             form_title="➕ Save Generated Secret to Vault",
             initial={"password": secret_val, "notes": default_note},
+            svk=svk,
         )
         if not payload_dict:
             console.print("[dim]Save cancelled.[/dim]\n")
@@ -1361,14 +1344,10 @@ def _handle_generate_password(api: ApiClient, svk: bytes)-> None:
             "password": secret_val,
             "notes": notes,
         }
+
     plaintext_str = json.dumps(payload_dict)
     item_id = str(uuid.uuid4())
-
-    encrypted_data = encrypt_vault_item(
-        svk=svk,
-        item_id=item_id,
-        plaintext=plaintext_str,
-    )
+    encrypted_data = encrypt_vault_item(svk=svk, item_id=item_id, plaintext=plaintext_str)
 
     try:
         with console.status("[bold green]Encrypting and storing generated secret...[/bold green]"):
@@ -1385,6 +1364,87 @@ def _handle_generate_password(api: ApiClient, svk: bytes)-> None:
         console.print(
             f"[bold red]Failed to save generated secret ({e.response.status_code}): {e.response.text}[/bold red]\n"
         )
+
+
+def _handle_generated_history(api: ApiClient, svk: bytes) -> None:
+    """Opens the interactive table of the last 15 SVK-encrypted generated passwords."""
+    picked = run_generated_history_dialog(svk=svk)
+    if picked == "__empty__":
+        console.print("[dim]No generated passwords in history yet.[/dim]\n")
+    elif picked == "__cleared__":
+        console.print("[bold green]✓ Generated password history cleared.[/bold green]\n")
+    elif picked:
+        _save_secret_to_vault(api=api, svk=svk, secret_val=picked)
+
+
+def _handle_generate_password(api: ApiClient, svk: bytes) -> None:
+    """Prompts for preferences, generates a CSPRNG secret, records it in the 15-item history, and optionally saves it."""
+    gen_type = interactive_choice(
+        title="🎲 Secret Generator",
+        prompt_text="Choose an option:",
+        options=[
+            ("password", "Random Password", "High-entropy character password (letters, digits, symbols)"),
+            ("passphrase", "Diceware Passphrase", "Memorable multi-word passphrase"),
+            ("history", "🕘 Generated History (Last 15)", "Browse, copy, or save your last 15 generated passwords"),
+        ],
+        default_value="password",
+    )
+    if gen_type is None:
+        return
+    if gen_type == "history":
+        _handle_generated_history(api=api, svk=svk)
+        return
+
+    if gen_type == "password":
+        length_str = interactive_text_input(
+            label="Password Length",
+            title="🎲 Password Generator",
+            hint="Recommended: 16–32 characters",
+            default="20",
+        )
+        if length_str is None:
+            return
+        try:
+            length = int(length_str)
+        except ValueError:
+            length = 20
+
+        def regen_fn() -> str:
+            val = generate_password(length=length)
+            record_generated_secret(svk=svk, secret=val, kind="password")
+            return val
+
+        secret_val = regen_fn()
+    else:
+        words_str = interactive_text_input(
+            label="Number of Words",
+            title="🎲 Passphrase Generator",
+            hint="Recommended: 4–6 Diceware words",
+            default="4",
+        )
+        if words_str is None:
+            return
+        try:
+            num_words = int(words_str)
+        except ValueError:
+            num_words = 4
+
+        def regen_fn() -> str:
+            val = generate_passphrase(num_words=num_words)
+            record_generated_secret(svk=svk, secret=val, kind="passphrase")
+            return val
+
+        secret_val = regen_fn()
+
+    save_confirm, secret_val = run_generated_secret_dialog(
+        initial_secret=secret_val,
+        regenerate_fn=regen_fn,
+        svk=svk,
+    )
+    if not save_confirm:
+        return
+
+    _save_secret_to_vault(api=api, svk=svk, secret_val=secret_val)
         
 def _handle_rotate_password(api: ApiClient, svk: bytes)-> None:
     """Interactively prompts for a new master password, derives new keys,
@@ -1586,6 +1646,8 @@ def _decrypt_all_vault_items(api: ApiClient, svk: bytes) -> tuple[list[dict], in
                 auth_tag_b64=item["auth_tag"],
             )
             secret_data = json.loads(plaintext_str)
+            if secret_data.get("item_type") == "file":
+                continue
             decrypted_items.append(
                 {
                     "title": secret_data.get("title", ""),
@@ -1861,6 +1923,195 @@ def _handle_import_vault(
         )
 
 
+MAX_SECURE_FILE_BYTES = 512 * 1024  # 512 KiB
+
+
+def _handle_list_files(
+    api: ApiClient,
+    svk: bytes,
+    index_map: Optional[Dict[str, str]] = None,
+) -> None:
+    """Lists only encrypted file items stored in the vault, separated from login passwords."""
+    try:
+        with console.status("[bold green]Fetching & decrypting secure files...[/bold green]"):
+            raw_items = api.list_vault_items()
+
+        if index_map is not None:
+            index_map.clear()
+
+        table = Table(
+            title="📁 Encrypted Vault Files",
+            show_lines=True,
+            header_style="bold magenta",
+        )
+        table.add_column("#", style="bold white", justify="right", no_wrap=True)
+        table.add_column("Item ID", style="dim", no_wrap=True)
+        table.add_column("Title", style="bold cyan")
+        table.add_column("Filename", style="green")
+        table.add_column("Size", style="yellow", justify="right", no_wrap=True)
+        table.add_column("Notes", style="dim")
+
+        file_idx = 0
+        for item in raw_items:
+            item_id = str(item["id"])
+            try:
+                pt = decrypt_vault_item(
+                    svk=svk,
+                    item_id=item_id,
+                    nonce_b64=item["nonce"],
+                    ciphertext_b64=item["ciphertext"],
+                    auth_tag_b64=item["auth_tag"],
+                )
+                data = json.loads(pt)
+                if data.get("item_type") != "file":
+                    continue
+                file_idx += 1
+                if index_map is not None:
+                    index_map[str(file_idx)] = item_id
+                size_b = int(data.get("size_bytes", 0))
+                size_str = f"{size_b} B" if size_b < 1024 else f"{size_b / 1024:.1f} KiB"
+                table.add_row(
+                    str(file_idx),
+                    item_id,
+                    f"📄 {data.get('title', '<Untitled>')}",
+                    data.get("filename", "unknown"),
+                    size_str,
+                    data.get("notes", ""),
+                )
+            except Exception:
+                continue
+
+        if file_idx == 0:
+            console.print("[dim]No encrypted files stored yet. Use [bold cyan]add-file <path>[/bold cyan] to upload one.[/dim]\n")
+            return
+
+        console.print(table)
+        console.print("[dim]Tip: Use [bold cyan]save-file <#>[/bold cyan] to decrypt & save a file to disk.[/dim]\n")
+    except httpx.HTTPStatusError as e:
+        console.print(f"[bold red]Failed to fetch files ({e.response.status_code}): {e.response.text}[/bold red]\n")
+
+
+def _handle_add_file_item(
+    api: ApiClient, svk: bytes, filepath: Optional[str] = None
+) -> None:
+    """Encrypts a small sensitive file (e.g., SSH key, .env) with SVK and stores it in the vault."""
+    try:
+        if not filepath:
+            filepath = (
+                interactive_text_input(
+                    label="Path to file to encrypt",
+                    title="📤 Upload & Encrypt Secure File",
+                    hint="Supports SSH keys, .env, recovery codes (up to 512 KiB)",
+                    required=True,
+                )
+                or ""
+            ).strip()
+        if not filepath:
+            console.print("[dim]Upload cancelled.[/dim]\n")
+            return
+
+        target = Path(filepath.strip("\"'")).expanduser()
+        if not target.is_file():
+            console.print(f"[bold red]File not found: {target}[/bold red]\n")
+            return
+
+        raw_bytes = target.read_bytes()
+        if len(raw_bytes) > MAX_SECURE_FILE_BYTES:
+            console.print(
+                f"[bold red]File too large ({len(raw_bytes)} bytes). Maximum is {MAX_SECURE_FILE_BYTES} bytes.[/bold red]\n"
+            )
+            return
+
+        title = interactive_text_input(
+            label="Title for this file",
+            title="📄 Secure File Metadata",
+            default=target.name,
+            required=True,
+        )
+        if not title:
+            console.print("[dim]Upload cancelled.[/dim]\n")
+            return
+
+        notes = (
+            interactive_text_input(
+                label="Notes (optional)",
+                title="📄 Secure File Notes",
+                default="",
+            )
+            or ""
+        ).strip()
+
+        payload = {
+            "item_type": "file",
+            "title": title.strip(),
+            "filename": target.name,
+            "content_b64": base64.b64encode(raw_bytes).decode("utf-8"),
+            "size_bytes": len(raw_bytes),
+            "notes": notes,
+        }
+        item_id = str(uuid.uuid4())
+        enc = encrypt_vault_item(svk=svk, item_id=item_id, plaintext=json.dumps(payload))
+
+        with console.status("[bold green]Encrypting & uploading secure file...[/bold green]"):
+            api.create_vault_item(
+                item_id=item_id,
+                nonce_b64=enc["nonce"],
+                ciphertext_b64=enc["ciphertext"],
+                auth_tag_b64=enc["auth_tag"],
+            )
+        console.print(
+            f"[bold green]✓ Secure file '{title.strip()}' ({len(raw_bytes)} bytes) encrypted and stored! (ID: {item_id})[/bold green]\n"
+        )
+    except httpx.HTTPStatusError as e:
+        console.print(f"[bold red]Failed to store file ({e.response.status_code}): {e.response.text}[/bold red]\n")
+    except Exception as e:
+        console.print(f"[bold red]Failed to encrypt file: {e}[/bold red]\n")
+
+
+def _handle_save_file_item(
+    api: ApiClient,
+    svk: bytes,
+    item_id: Optional[str] = None,
+    dest_path: Optional[str] = None,
+) -> None:
+    """Decrypts an encrypted file item from the vault and writes it to disk with 0600 permissions."""
+    try:
+        resolved = _fetch_decrypted_item_by_id(api=api, svk=svk, item_id=item_id)
+        if not resolved:
+            return
+        _, data = resolved
+        if data.get("item_type") != "file" or "content_b64" not in data:
+            console.print("[bold red]Error: Selected vault item is not an encrypted file.[/bold red]\n")
+            return
+
+        default_name = data.get("filename", "recovered_file")
+        out_path_str = dest_path or interactive_text_input(
+            label="Save decrypted file to",
+            title="💾 Save Decrypted File",
+            hint="File will be saved with owner-only 0600 permissions",
+            default=default_name,
+            required=True,
+        )
+        if not out_path_str:
+            console.print("[dim]Save cancelled.[/dim]\n")
+            return
+
+        out_path = Path(out_path_str.strip().strip("\"'")).expanduser()
+        if out_path.parent and not out_path.parent.exists():
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+
+        out_path.write_bytes(base64.b64decode(data["content_b64"]))
+        try:
+            os.chmod(out_path, 0o600)
+        except OSError:
+            pass
+        console.print(f"[bold green]✓ Decrypted file saved to [white]{out_path}[/white] (mode 0600).[/bold green]\n")
+    except httpx.HTTPStatusError as e:
+        console.print(f"[bold red]Failed to fetch file ({e.response.status_code}): {e.response.text}[/bold red]\n")
+    except Exception as e:
+        console.print(f"[bold red]Failed to save file: {e}[/bold red]\n")
+
+
 def _print_help_table() -> None:
     """Displays available interactive commands."""
     table = Table(title="Available Interactive Commands", show_header=True)
@@ -1870,10 +2121,14 @@ def _print_help_table() -> None:
     table.add_row("show <# | id>", "Reveal full details and strength for a single item")
     table.add_row("copy <# | id>", "Copy item password to clipboard (auto-clears in 20s)")
     table.add_row("add", "Prompt for credentials, encrypt locally, and store")
+    table.add_row("files", "List encrypted files stored in your vault")
+    table.add_row("add-file [path]", "Encrypt and store a small sensitive file (SSH key, .env)")
+    table.add_row("save-file <# | id> [dest]", "Decrypt and save an encrypted file to disk")
     table.add_row("update <# | id>", "Update an existing item with fresh encryption")
     table.add_row("search [query] [--reveal]", "Search vault items in memory by keyword")
     table.add_row("delete <# | id>", "Delete an item permanently by # or UUID")
     table.add_row("generate (or gen)", "Generate a CSPRNG password or Diceware passphrase")
+    table.add_row("gen-history", "Browse your last 15 generated passwords")
     table.add_row("health (or audit)", "Check for weak or reused passwords in your vault")
     table.add_row("rotate (or passwd)", "Rotate master password instantly via O(1) key re-wrapping")
     table.add_row("2fa setup", "Set up TOTP two-factor authentication")
