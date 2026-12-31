@@ -1459,17 +1459,47 @@ def _security_submenu(api: ApiClient, svk: bytes, console: Console) -> None:
 
 
 MAIN_MENU_OPTIONS: List[Tuple[str, str, str]] = [
-    ("browse", "Browse Passwords", "Navigate your login accounts directly inside the Rich table"),
-    ("search", "Search Passwords", "Filter login accounts by title, username, email, or notes"),
-    ("add", "Add New Account", "Open the account form to encrypt & store a new login"),
-    ("files", "Encrypted Files", "Dedicated vault section for SSH keys, .env, and secure files"),
-    ("generate", "Password Generator", "Generate secrets or view your last 15 generated passwords"),
-    ("health", "Vault Health Audit", "Scan login passwords in RAM for weak or reused secrets"),
-    ("portability", "Import / Export", "Create or restore encrypted JSON and CSV backups"),
-    ("security", "Security Settings", "Rotate master password (O(1)) or configure 2FA"),
-    ("classic", "Typed Command Mode", "Switch to the traditional CLI prompt"),
-    ("exit", "Lock Vault & Exit", "Purge encryption keys from RAM and quit"),
+    ("browse", "Browse Passwords", "View and manage saved logins"),
+    ("search", "Search Passwords", "Filter logins by title, user, or notes"),
+    ("add", "Add New Account", "Encrypt and store a new login"),
+    ("files", "Encrypted Files", "Store SSH keys, .env, and secure files"),
+    ("generate", "Password Generator", "Generate passwords and view history"),
+    ("health", "Vault Health Audit", "Check for weak or reused passwords"),
+    ("portability", "Import / Export", "Backup or restore JSON and CSV vaults"),
+    ("security", "Security Settings", "Change master password or setup 2FA"),
+    ("classic", "Typed Command Mode", "Switch to traditional CLI prompt"),
+    ("exit", "Lock Vault & Exit", "Clear keys from RAM and quit"),
 ]
+
+
+def _pause_for_return(
+    message: str = "Press Enter or Esc to return to Main Menu...",
+) -> None:
+    """Waits for Enter/Esc/q in TTY mode so printed output stays visible before redrawing the menu."""
+    if not sys.stdin.isatty():
+        return
+
+    kb = KeyBindings()
+
+    @kb.add("enter")
+    @kb.add("escape")
+    @kb.add("q")
+    @kb.add("c-c")
+    def _done(event: Any) -> None:
+        event.app.exit()
+
+    control = FormattedTextControl(
+        lambda: ANSI(f"\x1b[2m{message}\x1b[0m"),
+        focusable=True,
+        show_cursor=False,
+    )
+    app: Application[None] = Application(
+        layout=Layout(Window(content=control, height=1, always_hide_cursor=True)),
+        key_bindings=kb,
+        full_screen=False,
+        erase_when_done=True,
+    )
+    app.run()
 
 
 def run_interactive_menu(
@@ -1500,7 +1530,8 @@ def run_interactive_menu(
                 f"[dim]Auto-lock: {idle_timeout_seconds // 60} min[/dim]"
             ),
             options=MAIN_MENU_OPTIONS,
-            allow_esc=False,
+            allow_esc=True,
+            esc_label="Exit",
         )
 
         now = time.monotonic()
@@ -1511,7 +1542,22 @@ def run_interactive_menu(
             return "exit"
         last_activity = now
 
-        if choice is None or choice == "exit":
+        if choice is None:
+            if interactive_confirm(
+                message="Lock vault and exit SecureBox?",
+                title="Confirm Exit",
+                confirm_label="Yes, Lock & Exit",
+                cancel_label="Cancel",
+                default=False,
+                danger=True,
+            ):
+                console.print(
+                    "[bold yellow]Locking vault and purging encryption keys from memory. Goodbye![/bold yellow]"
+                )
+                return "exit"
+            continue
+
+        if choice == "exit":
             console.print(
                 "[bold yellow]Locking vault and purging encryption keys from memory. Goodbye![/bold yellow]"
             )
@@ -1537,6 +1583,7 @@ def run_interactive_menu(
             _handle_generate_password(api=api, svk=svk)
         elif choice == "health":
             _handle_vault_health(api=api, svk=svk)
+            _pause_for_return()
         elif choice == "portability":
             _portability_submenu(api=api, svk=svk, console=console)
         elif choice == "security":

@@ -611,41 +611,42 @@ def build_menu_card_panel(
     options: List[Tuple[str, str, str]],
     selected_idx: int,
     allow_esc: bool = True,
-) -> Panel:
-    """Builds a unified Rich Panel menu card for Main Menu and submenus."""
+    esc_label: str = "Back",
+) -> Table:
+    """Builds a unified Rich Table menu matching the browse passwords table style."""
+    table_title = f"[bold cyan]{title}[/bold cyan]"
+    if header_info:
+        table_title = f"{table_title}\n{header_info}"
+
+    esc_hint = f" · [bold red]Esc[/bold red] {esc_label}" if allow_esc else ""
+    caption = f"[bold cyan]↑/↓[/bold cyan] Navigate · [bold cyan]Enter[/bold cyan] Select{esc_hint}"
+
     opt_table = Table(
-        box=box.SIMPLE_HEAD,
-        show_header=True,
+        title=table_title,
+        caption=caption,
+        caption_justify="center",
+        box=box.ROUNDED,
+        show_lines=True,
         header_style="bold magenta",
+        border_style="cyan",
         padding=(0, 2),
         expand=True,
     )
-    opt_table.add_column("", width=3, no_wrap=True)
-    opt_table.add_column("Option", style="bold cyan", width=24, no_wrap=True)
+    opt_table.add_column("#", style="bold white", justify="right", width=6, no_wrap=True)
+    opt_table.add_column("Option", style="bold cyan", width=20, no_wrap=True)
     opt_table.add_column("Description", style="dim")
 
     for idx, (_, label, desc) in enumerate(options):
         is_sel = idx == selected_idx
+        num_cell = f"[bold bright_cyan]❯ {idx + 1}[/bold bright_cyan]" if is_sel else str(idx + 1)
         opt_table.add_row(
-            "[bold bright_cyan]❯[/bold bright_cyan]" if is_sel else " ",
+            num_cell,
             label,
             desc,
             style="on #1e3a5f" if is_sel else None,
         )
 
-    esc_hint = " · Esc Back" if allow_esc else ""
-    parts: List[Any] = [opt_table]
-    if header_info:
-        parts.insert(0, header_info)
-
-    return Panel(
-        Group(*parts),
-        title=f"[bold cyan]{title}[/bold cyan]",
-        subtitle=f"[dim]↑/↓ Navigate · Enter Select{esc_hint}[/dim]",
-        border_style="cyan",
-        box=box.ROUNDED,
-        padding=(1, 2),
-    )
+    return opt_table
 
 
 def run_menu_card(
@@ -654,6 +655,7 @@ def run_menu_card(
     header_info: str = "",
     allow_esc: bool = True,
     esc_value: Optional[str] = None,
+    esc_label: str = "Back",
 ) -> Optional[str]:
     """Runs an in-place Rich Panel menu card (erases cleanly on selection)."""
     state = {"idx": 0}
@@ -674,6 +676,7 @@ def run_menu_card(
                 options=options,
                 selected_idx=state["idx"],
                 allow_esc=allow_esc,
+                esc_label=esc_label,
             )
         )
         return ANSI(buf.getvalue())

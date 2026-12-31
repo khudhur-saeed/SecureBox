@@ -1662,6 +1662,20 @@ def _decrypt_all_vault_items(api: ApiClient, svk: bytes) -> tuple[list[dict], in
     return decrypted_items, failed_count
 
 
+def _default_downloads_path(filename: str) -> Path:
+    """Returns `<home>/Downloads/<filename>` for default exports and file downloads."""
+    return Path.home() / "Downloads" / filename
+
+
+def _resolve_output_path(raw_path: str, default_filename: str) -> Path:
+    """Resolves a user-entered output path, appending `default_filename` if it points to a directory."""
+    cleaned = raw_path.strip().strip("\"'")
+    target = Path(cleaned).expanduser()
+    if cleaned.endswith(("/", "\\")) or target.is_dir():
+        return target / default_filename
+    return target
+
+
 def _handle_export_vault(
     api: ApiClient, svk: bytes, filepath: Optional[str] = None
 ) -> None:
@@ -1758,20 +1772,23 @@ def _handle_export_vault(
                 console.print("[dim]Export cancelled.[/dim]\n")
                 return
 
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        default_name = f"securebox_export_{timestamp}.{export_format}"
         if not filepath:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            default_name = f"securebox_export_{timestamp}.{export_format}"
+            default_dest = str(_default_downloads_path(default_name))
             entered_path = interactive_text_input(
                 label="Output file path",
                 title="Save Backup File",
-                hint="Press Enter to accept the suggested filename or edit it",
-                default=default_name,
+                hint="Press Enter for ~/Downloads or enter a custom path",
+                default=default_dest,
                 required=True,
             )
             if not entered_path:
                 console.print("[dim]Export cancelled.[/dim]\n")
                 return
-            filepath = entered_path.strip().strip("\"'")
+            filepath = str(_resolve_output_path(entered_path, default_name))
+        else:
+            filepath = str(_resolve_output_path(filepath, default_name))
 
         with console.status("[bold green]Writing export file...[/bold green]"):
             if export_format == "csv":
@@ -2085,18 +2102,19 @@ def _handle_save_file_item(
             return
 
         default_name = data.get("filename", "recovered_file")
+        default_dest = str(_default_downloads_path(default_name))
         out_path_str = dest_path or interactive_text_input(
             label="Save decrypted file to",
             title="Save Decrypted File",
-            hint="File will be saved with owner-only 0600 permissions",
-            default=default_name,
+            hint="Press Enter for ~/Downloads or enter a custom path (mode 0600)",
+            default=default_dest,
             required=True,
         )
         if not out_path_str:
             console.print("[dim]Save cancelled.[/dim]\n")
             return
 
-        out_path = Path(out_path_str.strip().strip("\"'")).expanduser()
+        out_path = _resolve_output_path(out_path_str, default_name)
         if out_path.parent and not out_path.parent.exists():
             out_path.parent.mkdir(parents=True, exist_ok=True)
 

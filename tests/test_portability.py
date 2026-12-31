@@ -170,3 +170,11 @@ def test_cli_export_and_import_handlers_with_duplicate_skip(tmp_path: Path, monk
         decrypted_titles.add(json.loads(pt)["title"])
     assert decrypted_titles == {"GitHub", "AWS Root"}
     assert item_fingerprint(SAMPLE_ITEMS[0]) != item_fingerprint(SAMPLE_ITEMS[1])
+
+
+def test_downloads_default_and_resolve_output_path(tmp_path: Path):
+    from Client.main import _default_downloads_path, _resolve_output_path
+
+    assert _default_downloads_path("secret.env") == Path.home() / "Downloads" / "secret.env"
+    assert _resolve_output_path(str(tmp_path), "secret.env") == tmp_path / "secret.env"
+    assert _resolve_output_path(f"{tmp_path}/custom.env", "secret.env") == tmp_path / "custom.env"

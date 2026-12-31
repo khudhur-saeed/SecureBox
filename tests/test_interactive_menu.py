@@ -385,3 +385,57 @@ def test_ui_dialogs_menu_card_and_live_pipe_inputs(monkeypatch):
             assert should_save is False
             assert final_sec == "MyGenPass123!"
             assert copied_secret["val"] == "MyGenPass123!"
+
+
+def test_run_interactive_menu_esc_confirms_exit(monkeypatch):
+    svk = os.urandom(32)
+    api = MagicMock()
+
+    # First press Esc (None), cancel exit -> returns to menu; then pick "classic"
+    menu_responses = iter([None, "classic"])
+    monkeypatch.setattr("Client.interactive_menu.run_menu_card", lambda **kw: next(menu_responses))
+    monkeypatch.setattr("Client.interactive_menu.interactive_confirm", lambda **kw: False)
+    assert (
+        run_interactive_menu(
+            api=api,
+            svk=svk,
+            user_email="alice@example.com",
+            console=Console(quiet=True),
+        )
+        == "classic"
+    )
+
+    # Press Esc (None), confirm exit -> returns "exit"
+    monkeypatch.setattr("Client.interactive_menu.run_menu_card", lambda **kw: None)
+    monkeypatch.setattr("Client.interactive_menu.interactive_confirm", lambda **kw: True)
+    assert (
+        run_interactive_menu(
+            api=api,
+            svk=svk,
+            user_email="alice@example.com",
+            console=Console(quiet=True),
+        )
+        == "exit"
+    )
+
+
+def test_run_interactive_menu_health_pauses_for_return(monkeypatch):
+    svk = os.urandom(32)
+    api = MagicMock()
+    calls = []
+
+    menu_responses = iter(["health", "exit"])
+    monkeypatch.setattr("Client.interactive_menu.run_menu_card", lambda **kw: next(menu_responses))
+    monkeypatch.setattr("Client.main._handle_vault_health", lambda **kw: calls.append("health"))
+    monkeypatch.setattr("Client.interactive_menu._pause_for_return", lambda *a, **kw: calls.append("pause"))
+
+    assert (
+        run_interactive_menu(
+            api=api,
+            svk=svk,
+            user_email="alice@example.com",
+            console=Console(quiet=True),
+        )
+        == "exit"
+    )
+    assert calls == ["health", "pause"]
